@@ -305,7 +305,7 @@ func openHTTPStream(ctx context.Context, cfg agentConfig, n nodeConfig, address,
 	req.Header.Set("Makers-Conversation-Id", sessionID)
 	req.Header.Set("X-Tunnel-Token", token)
 	if accessCookie != "" {
-		req.Header.Set("Cookie", n.AccessCookie)
+		req.Header.Set("Cookie", accessCookie)
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {

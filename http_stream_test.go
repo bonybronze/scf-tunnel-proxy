@@ -210,6 +210,18 @@ func TestEdgeOneCookieFileIsReadFresh(t *testing.T) {
 	if _, err := node.accessCookie(); err == nil {
 		t.Fatal("invalid cookie file accepted")
 	}
+	if err := os.WriteFile(path, []byte("eo_token=private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := newStreamTestServer(t)
+	liveNode := testStreamNode(server)
+	liveNode.AccessCookie = "stale"
+	liveNode.AccessCookieFile = path
+	stream, err := openHTTPStream(context.Background(), agentConfig{}, liveNode, "example.com:80", "test-token")
+	if err != nil {
+		t.Fatal("cookie file was not used for the actual connection:", err)
+	}
+	stream.Close()
 }
 
 func TestEdgeOneRejectsLegacySCFAddress(t *testing.T) {
