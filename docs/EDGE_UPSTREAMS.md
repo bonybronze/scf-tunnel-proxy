@@ -35,7 +35,15 @@ EdgeOne 使用独立的协议 5：POST 打开会话并返回 SSE 下行流，后
 - 连续 HTTPS 请求成功，证书校验通过。
 - 本地全双工、半关闭、超时、私网目标拒绝、会话缺失拒绝和秘密脱敏测试通过。
 
-预览域名的访问 Cookie 通常约 3 小时到期。长期使用请绑定自己的 HTTPS 域名，不要通过反复部署来刷新凭据。单会话 300 秒是平台限制，客户端应在连接结束后重新建立会话，不能把已有 TCP 静默迁移到其他节点。
+预览域名的访问 Cookie 通常约 3 小时到期。长期使用仍建议绑定自己的 HTTPS 域名。单会话 300 秒是平台限制，客户端应在连接结束后重新建立会话，不能把已有 TCP 静默迁移到其他节点。
+
+暂时使用预览域名时，可通过官方 `DescribePagesEncipherToken` 刷新，不需要重新部署：
+
+```bash
+python3 ops/edgeone_check.py --refresh
+```
+
+无人值守部署使用 `ops/edgeone_refresh.py`：刷新助手持有 API Token，代理节点使用 `access_cookie_file` 指向助手原子更新的 Cookie 文件。代理进程不需要管理 API Token，也不需要因刷新而重启。`ops/edgeone-refresh.service.example` 与 `.timer.example` 是 systemd 模板；替换 `__EDGEONE_HOST__` 并调整实际路径后每小时刷新。API Token 应为 root 私有的 0600 文件，Cookie 文件只允许代理用户读取。刷新失败保留原 Cookie，不应重启入口。
 
 ## 阿里云 ESA 部署
 

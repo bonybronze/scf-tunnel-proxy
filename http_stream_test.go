@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -175,6 +176,50 @@ func TestHTTPStreamSecretsStayPrivate(t *testing.T) {
 	}
 	if got := p.config().Nodes[0].AccessCookie; got != "eo_token=private-preview" {
 		t.Fatalf("blank preview cookie did not retain the private value: %q", got)
+	}
+	withFile := editableSettings(p)
+	withFile.Nodes[0].AccessCookieFile = filepath.Join(t.TempDir(), "preview-cookie")
+	if err := p.saveSettings(withFile); err != nil {
+		t.Fatal(err)
+	}
+	withoutFile := editableSettings(p)
+	withoutFile.Nodes[0].AccessCookieFile = ""
+	if err := p.saveSettings(withoutFile); err != nil || p.config().Nodes[0].AccessCookieFile == "" {
+		t.Fatal("settings save discarded the preview cookie file")
+	}
+}
+
+func TestEdgeOneCookieFileIsReadFresh(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "preview-cookie")
+	node := nodeConfig{AccessCookie: "stale", AccessCookieFile: path}
+	if err := os.WriteFile(path, []byte("eo_token=first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := node.accessCookie(); err != nil || got != "eo_token=first" {
+		t.Fatalf("initial cookie = %q, %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte("eo_token=second\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := node.accessCookie(); err != nil || got != "eo_token=second" {
+		t.Fatalf("refreshed cookie = %q, %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte("bad\r\ncookie"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.accessCookie(); err == nil {
+		t.Fatal("invalid cookie file accepted")
+	}
+}
+
+func TestEdgeOneRejectsLegacySCFAddress(t *testing.T) {
+	_, p := setupTest(t)
+	s := editableSettings(p)
+	s.Nodes[0].Provider = "edgeone"
+	s.Nodes[0].URL = "wss://service.ap-guangzhou.scf.tencentcs.com/tunnel"
+	s.Nodes[0].Rates = &costRates{}
+	if err := validateSettings(s); err == nil || !strings.Contains(err.Error(), "旧 SCF") {
+		t.Fatal("legacy SCF endpoint was accepted as an EdgeOne Agent")
 	}
 }
 

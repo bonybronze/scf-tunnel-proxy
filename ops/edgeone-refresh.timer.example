@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the EdgeOne preview cookie every hour
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

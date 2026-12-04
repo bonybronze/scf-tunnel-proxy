@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import urllib.error
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 import urllib.request
 
 
@@ -48,6 +48,21 @@ def deploy(cli, project, area):
     print("EdgeOne deployment succeeded; checking TCP separately")
 
 
+def refresh_preview():
+    from edgeone_refresh import load_api_token, refresh
+    path = private_dir() / "edgeone-agent-access.json"
+    record = json.loads(path.read_text())
+    if record.get("type") != "preset":
+        print("Custom domain does not need preview refresh")
+        return
+    host = urlsplit(record["url"]).hostname
+    cookie = refresh(host, load_api_token())
+    query = dict(part.split("=", 1) for part in cookie.split("; "))
+    record["url"] = urlunsplit(("https", host, "", urlencode(query), ""))
+    private_write(path, json.dumps(record))
+    print("EdgeOne preview access refreshed without deployment")
+
+
 def cookies(url):
     jar = http.cookiejar.CookieJar()
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -74,6 +89,7 @@ def check(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deploy", action="store_true")
+    parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--project", default="cloudproxy-agent-stream")
     parser.add_argument("--path", default="/tunnel")
     parser.add_argument("--area", default="global", choices=("global", "overseas"))
@@ -81,4 +97,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.deploy:
         deploy(args.cli, args.project, args.area)
+    if args.refresh:
+        refresh_preview()
     check(args.path)

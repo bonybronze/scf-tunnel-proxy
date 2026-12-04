@@ -3,10 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -45,6 +47,26 @@ func (n nodeConfig) knownProvider() bool {
 	}
 	return false
 }
+func (n nodeConfig) accessCookie() (string, error) {
+	if n.AccessCookieFile == "" {
+		return n.AccessCookie, nil
+	}
+	file, err := os.Open(n.AccessCookieFile)
+	if err != nil {
+		return "", fmt.Errorf("cannot read EdgeOne preview access cookie")
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err != nil || len(raw) > 4096 {
+		return "", fmt.Errorf("invalid EdgeOne preview access cookie")
+	}
+	cookie := strings.TrimSpace(string(raw))
+	if strings.ContainsAny(cookie, "\r\n\x00") {
+		return "", fmt.Errorf("invalid EdgeOne preview access cookie")
+	}
+	return cookie, nil
+}
+
 func (n nodeConfig) needsExplicitRates() bool {
 	return n.provider() != "tencent" && n.provider() != "cloudflare"
 }

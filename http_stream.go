@@ -294,12 +294,17 @@ func openHTTPStream(ctx context.Context, cfg agentConfig, n nodeConfig, address,
 		cancel()
 		return nil, err
 	}
+	accessCookie, err := n.accessCookie()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Tunnel-Protocol", "5")
 	req.Header.Set("X-Tunnel-Session", sessionID)
 	req.Header.Set("Makers-Conversation-Id", sessionID)
 	req.Header.Set("X-Tunnel-Token", token)
-	if n.AccessCookie != "" {
+	if accessCookie != "" {
 		req.Header.Set("Cookie", n.AccessCookie)
 	}
 	transport := &http.Transport{
@@ -333,7 +338,7 @@ func openHTTPStream(ctx context.Context, cfg agentConfig, n nodeConfig, address,
 		}
 		return nil, fmt.Errorf("streaming tunnel rejected: %s", strings.TrimSpace(string(body)))
 	}
-	raw := &httpStream{ctx: requestCtx, cancel: cancel, response: response, events: bufio.NewReaderSize(response.Body, 128*1024), upload: &http.Client{Transport: transport.Clone()}, url: u.String(), token: token, cookie: n.AccessCookie, session: sessionID, remote: tcpStreamAddress(u), ready: make(chan struct{})}
+	raw := &httpStream{ctx: requestCtx, cancel: cancel, response: response, events: bufio.NewReaderSize(response.Body, 128*1024), upload: &http.Client{Transport: transport.Clone()}, url: u.String(), token: token, cookie: accessCookie, session: sessionID, remote: tcpStreamAddress(u), ready: make(chan struct{})}
 	close(raw.ready)
 	raw.confirmed.Store(ready == "true")
 	if ready == "pending" {

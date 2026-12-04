@@ -27,16 +27,17 @@ func (e *targetDialError) Error() string { return "target connection failed: " +
 type nodeConfig struct {
 	// Deployment metadata emitted by earlier releases; runtime limits and billing
 	// remain controlled by the tunnel protocol and explicit rates.
-	Memory       int        `json:"memory,omitempty"`
-	Timeout      int        `json:"timeout,omitempty"`
-	Provider     string     `json:"provider,omitempty"`
-	Disabled     bool       `json:"disabled,omitempty"`
-	Token        string     `json:"token,omitempty"`
-	AccessCookie string     `json:"access_cookie,omitempty"`
-	QuotaGroup   string     `json:"quota_group,omitempty"`
-	Rates        *costRates `json:"rates,omitempty"`
-	Region       string     `json:"region"`
-	URL          string     `json:"url"`
+	Memory           int        `json:"memory,omitempty"`
+	Timeout          int        `json:"timeout,omitempty"`
+	Provider         string     `json:"provider,omitempty"`
+	Disabled         bool       `json:"disabled,omitempty"`
+	Token            string     `json:"token,omitempty"`
+	AccessCookie     string     `json:"access_cookie,omitempty"`
+	AccessCookieFile string     `json:"access_cookie_file,omitempty"`
+	QuotaGroup       string     `json:"quota_group,omitempty"`
+	Rates            *costRates `json:"rates,omitempty"`
+	Region           string     `json:"region"`
+	URL              string     `json:"url"`
 }
 type agentConfig struct {
 	Logging        *logConfig   `json:"logging,omitempty"`

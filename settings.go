@@ -123,6 +123,12 @@ func validateSettings(s runtimeSettings) error {
 		if len(n.Region) > 128 || n.Region == "" || len(n.Token) > 256 || len(n.AccessCookie) > 4096 || len(n.QuotaGroup) > 128 || strings.ContainsAny(n.Region+n.QuotaGroup+n.Token+n.AccessCookie, "\r\n\x00") {
 			return fmt.Errorf("节点名称不能为空，令牌最长 256 字节")
 		}
+		if n.AccessCookieFile != "" && (len(n.AccessCookieFile) > 1024 || !filepath.IsAbs(n.AccessCookieFile)) {
+			return fmt.Errorf("预览 Cookie 文件必须使用绝对路径")
+		}
+		if n.provider() == "edgeone" && strings.Contains(strings.ToLower(u.Hostname()), ".scf.") {
+			return fmt.Errorf("EdgeOne 会话节点不能使用旧 SCF 地址；请使用 Agent 项目地址")
+		}
 		if !n.knownProvider() {
 			return fmt.Errorf("不支持的节点平台")
 		}
@@ -214,7 +220,7 @@ func (p *provider) config() agentConfig { return *p.configValue.Load() }
 
 // Compare effective defaults, since the UI may make implicit provider/rates explicit.
 func sameNodeConfig(a, b nodeConfig) bool {
-	return a.provider() == b.provider() && a.URL == b.URL && a.Token == b.Token && a.AccessCookie == b.AccessCookie && a.Region == b.Region && a.Disabled == b.Disabled && a.quotaGroup() == b.quotaGroup() && a.rates() == b.rates()
+	return a.provider() == b.provider() && a.URL == b.URL && a.Token == b.Token && a.AccessCookie == b.AccessCookie && a.AccessCookieFile == b.AccessCookieFile && a.Region == b.Region && a.Disabled == b.Disabled && a.quotaGroup() == b.quotaGroup() && a.rates() == b.rates()
 }
 func (p *provider) saveSettings(s runtimeSettings) error {
 	p.settingsMu.Lock()
@@ -224,7 +230,7 @@ func (p *provider) saveSettings(s runtimeSettings) error {
 		s.Password = current.Password
 	}
 	for i := range s.Nodes {
-		if s.Nodes[i].Token == "" || s.Nodes[i].AccessCookie == "" {
+		if s.Nodes[i].Token == "" || s.Nodes[i].AccessCookie == "" || s.Nodes[i].AccessCookieFile == "" {
 			for _, old := range current.Nodes {
 				if old.URL == s.Nodes[i].URL {
 					if s.Nodes[i].Token == "" {
@@ -232,6 +238,9 @@ func (p *provider) saveSettings(s runtimeSettings) error {
 					}
 					if s.Nodes[i].AccessCookie == "" {
 						s.Nodes[i].AccessCookie = old.AccessCookie
+					}
+					if s.Nodes[i].AccessCookieFile == "" {
+						s.Nodes[i].AccessCookieFile = old.AccessCookieFile
 					}
 					break
 				}
