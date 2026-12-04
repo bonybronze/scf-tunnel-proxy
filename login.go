@@ -27,8 +27,15 @@ type dashboardSession struct {
 }
 
 type dashboardSessions struct {
-	mu    sync.Mutex
-	items map[string]dashboardSession
+	mu          sync.Mutex
+	items       map[string]dashboardSession
+	loginTokens map[string]time.Time
+}
+
+type loginPageData struct {
+	Failed  bool
+	Message string
+	Token   string
 }
 
 func credentialsHash(user, password string) [32]byte {
@@ -70,12 +77,52 @@ func (s *dashboardSessions) remove(r *http.Request) {
 	}
 }
 
+func (s *dashboardSessions) newLoginToken() string {
+	var token [32]byte
+	_, _ = rand.Read(token[:])
+	key := hex.EncodeToString(token[:])
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, expires := range s.loginTokens {
+		if !now.Before(expires) {
+			delete(s.loginTokens, id)
+		}
+	}
+	if len(s.loginTokens) >= maxDashboardSessions {
+		for id := range s.loginTokens {
+			delete(s.loginTokens, id)
+			break
+		}
+	}
+	s.loginTokens[key] = now.Add(15 * time.Minute)
+	return key
+}
+
+func (s *dashboardSessions) consumeLoginToken(key string) bool {
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expires, ok := s.loginTokens[key]
+	delete(s.loginTokens, key)
+	return ok && time.Now().Before(expires)
+}
+
 func (s *dashboardSessions) login(w http.ResponseWriter, r *http.Request, c agentConfig) {
-	failed := false
+	status := http.StatusOK
+	message := ""
 	switch r.Method {
 	case http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, 8192)
-		if err := r.ParseForm(); err == nil && validCredentials(c, r.PostForm.Get("username"), r.PostForm.Get("password")) {
+		parseErr := r.ParseForm()
+		// Some current browsers submit HTTP/IP forms with Origin: null. The
+		// one-time synchronizer token replaces that unavailable origin evidence.
+		if r.Header.Get("Origin") == "null" && !s.consumeLoginToken(r.PostForm.Get("csrf_token")) {
+			status = http.StatusForbidden
+			message = "登录校验已失效，请刷新页面后重试。"
+		} else if parseErr == nil && validCredentials(c, r.PostForm.Get("username"), r.PostForm.Get("password")) {
 			var token [32]byte
 			_, _ = rand.Read(token[:])
 			key := hex.EncodeToString(token[:])
@@ -98,8 +145,10 @@ func (s *dashboardSessions) login(w http.ResponseWriter, r *http.Request, c agen
 			setDashboardCookie(w, r, key, int(sessionTTL.Seconds()))
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
+		} else {
+			status = http.StatusUnauthorized
+			message = "用户名或密码不正确，请重试。"
 		}
-		failed = true
 	case http.MethodGet:
 		if s.valid(r, c) {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -111,8 +160,6 @@ func (s *dashboardSessions) login(w http.ResponseWriter, r *http.Request, c agen
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if failed {
-		w.WriteHeader(http.StatusUnauthorized)
-	}
-	_ = loginPage.Execute(w, failed)
+	w.WriteHeader(status)
+	_ = loginPage.Execute(w, loginPageData{Failed: message != "", Message: message, Token: s.newLoginToken()})
 }

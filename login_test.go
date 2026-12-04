@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -65,5 +66,36 @@ func TestDashboardSessionLifecycle(t *testing.T) {
 	}
 	if w := request("GET", "/api/stats", "", "", cookie); w.Code != 401 {
 		t.Fatal("old session remained valid after credential change")
+	}
+}
+
+func TestOpaqueOriginLoginRequiresOneTimeCSRFToken(t *testing.T) {
+	c, p := setupTest(t)
+	h := dashboardHandler(c, p)
+	get := httptest.NewRequest(http.MethodGet, "http://192.168.200.235:8081/login", nil)
+	page := httptest.NewRecorder()
+	h.ServeHTTP(page, get)
+	match := regexp.MustCompile(`name="csrf_token" value="([0-9a-f]{64})"`).FindStringSubmatch(page.Body.String())
+	if len(match) != 2 {
+		t.Fatal("login page has no CSRF token")
+	}
+	form := url.Values{"username": {c.User}, "password": {c.Password}, "csrf_token": {match[1]}}.Encode()
+	post := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "http://192.168.200.235:8081/login", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", "null")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := post(form); w.Code != http.StatusSeeOther {
+		t.Fatalf("valid opaque-origin login returned %d", w.Code)
+	}
+	if w := post(form); w.Code != http.StatusForbidden {
+		t.Fatal("one-time login token was replayed")
+	}
+	form = url.Values{"username": {c.User}, "password": {c.Password}}.Encode()
+	if w := post(form); w.Code != http.StatusForbidden {
+		t.Fatal("opaque-origin login bypassed CSRF token validation")
 	}
 }

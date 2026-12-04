@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 修复部分浏览器在 HTTP/IP 登录表单中发送 `Origin: null` 导致 403 的问题；登录使用有界、限时、一次性 CSRF 令牌，仍拒绝其他跨站来源。
+
 - 明确 Cloudflare、EdgeOne 与 ESA 三大免费上游方向，在设置中列出各自额度、限制与部署指南。
 - 新增 EdgeOne Makers Agents 原生上游：会话粘性、后台建连、SSE 二进制下行、重复上行、EOF 与私网目标拒绝；移除不兼容的 WebSocket 和无状态会话实验路线。
 - 实际验证 EdgeOne 的 HTTP 代理、SOCKS5 和连续 HTTPS 请求，目标证书校验通过；本地双工、超时与 SOCKS5 地址兼容性均有回归测试。

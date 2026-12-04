@@ -17,11 +17,12 @@
   <h1>登录控制台</h1>
   <p>使用现有的代理账号和密码登录。</p>
   <form action="/login" method="post">
+    <input type="hidden" name="csrf_token" value="{{.Token}}">
     <label for="username">用户名</label>
     <input id="username" name="username" autocomplete="username" maxlength="128" required>
     <label for="password">密码</label>
     <input id="password" name="password" type="password" autocomplete="current-password" maxlength="255" required>
-    {{if .}}<p role="alert">用户名或密码不正确，请重试。</p>{{end}}
+    {{if .Failed}}<p role="alert">{{.Message}}</p>{{end}}
     <button type="submit">登录</button>
   </form>
 </main></body>

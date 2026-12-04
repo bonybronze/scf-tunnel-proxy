@@ -259,7 +259,7 @@ var dashboardCSS string
 var settingsJS string
 
 func dashboardHandler(c agentConfig, p *provider) http.Handler {
-	sessions := dashboardSessions{items: make(map[string]dashboardSession)}
+	sessions := dashboardSessions{items: make(map[string]dashboardSession), loginTokens: make(map[string]time.Time)}
 	origin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/settings", p.settingsHandler)
@@ -295,8 +295,12 @@ func dashboardHandler(c agentConfig, p *provider) http.Handler {
 		switch r.URL.Path {
 		case "/login", "/logout":
 			if err := origin.Check(r); err != nil {
-				http.Error(w, "跨站请求已拒绝", http.StatusForbidden)
-				return
+				// Login has no ambient authority and requires a one-time token when
+				// an HTTP/IP browser supplies an opaque Origin instead of a host.
+				if !(r.URL.Path == "/login" && r.Method == http.MethodPost && r.Header.Get("Origin") == "null") {
+					http.Error(w, "跨站请求已拒绝", http.StatusForbidden)
+					return
+				}
 			}
 			if r.URL.Path == "/login" {
 				sessions.login(w, r, c)
