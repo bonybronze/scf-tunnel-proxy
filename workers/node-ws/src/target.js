@@ -1,6 +1,6 @@
-const dns = require('node:dns/promises');
-const net = require('node:net');
-const ipaddr = require('ipaddr.js');
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import ipaddr from 'ipaddr.js';
 
 function parseTarget(raw) {
   const match = /^\[([^\]]+)\]:(\d+)$/.exec(raw || '') || /^([^:]+):(\d+)$/.exec(raw || '');
@@ -35,14 +35,22 @@ async function resolveTarget(raw) {
 }
 
 async function connectTarget(target, network = 'ipv4') {
-  const resolved = await resolveTarget(target);
+  const resolved = typeof target === 'string' ? await resolveTarget(target) : target;
+  if (!resolved || !Array.isArray(resolved.addresses) || !Number.isInteger(resolved.port)) throw Error('invalid resolved target');
   const addresses = [...resolved.addresses].sort((a, b) => a.family - b.family);
   const selected = network === 'ipv6' ? addresses.find(item => item.family === 6) : addresses.find(item => item.family === 4);
   if (!selected) throw Error(`no ${network} route to target`);
   const socket = net.connect({ host: selected.address, port: resolved.port, family: selected.family, timeout: 8000 });
   socket.on('timeout', () => socket.destroy(Error('target connection timeout')));
-  socket.once('connect', () => socket.setTimeout(0));
+  await new Promise((resolve, reject) => {
+    const cleanup = () => { socket.off('connect', connected); socket.off('error', failed); };
+    const connected = () => { cleanup(); resolve(); };
+    const failed = error => { cleanup(); reject(error); };
+    socket.once('connect', connected);
+    socket.once('error', failed);
+  });
+  socket.setTimeout(0);
   return socket;
 }
 
-module.exports = { parseTarget, publicAddress, resolveTarget, connectTarget };
+export { parseTarget, publicAddress, resolveTarget, connectTarget };

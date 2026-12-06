@@ -1,7 +1,8 @@
-const http = require('node:http');
-const { timingSafeEqual } = require('node:crypto');
-const { WebSocketServer } = require('ws');
-const { resolveTarget, connectTarget } = require('./target');
+import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { resolveTarget, connectTarget } from './target.js';
 
 function authorized(request, token) {
   if (!token) return false;
@@ -101,7 +102,7 @@ async function bridge(ws, request, resolve, connect) {
     ready = true;
     target.on('data', chunk => {
       if (closed) return;
-      account(chunk.byteLength);
+      try { account(chunk.byteLength); } catch { close(1009); return; }
       lastActivity = Date.now();
       if (ws.bufferedAmount > 1024 * 1024) target.pause();
       ws.send(chunk, { binary: true }, () => {
@@ -120,9 +121,10 @@ async function bridge(ws, request, resolve, connect) {
 }
 
 const server = createTunnelServer();
-if (require.main === module) {
-  const port = Number(process.env.PORT || 9000);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const port = Number(process.env.PORT || process.env._FAAS_RUNTIME_PORT || 9000);
   server.listen(port, '0.0.0.0');
 }
 
-module.exports = { createTunnelServer, bridge };
+export { createTunnelServer, bridge };
+export default server;

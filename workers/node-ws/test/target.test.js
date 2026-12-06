@@ -1,6 +1,6 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { parseTarget, publicAddress, resolveTarget } = require('../src/target');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseTarget, publicAddress, resolveTarget } from '../src/target.js';
 
 test('target syntax and public address policy', async () => {
   assert.deepEqual(parseTarget('Example.COM:443'), { hostname: 'example.com', port: 443 });
