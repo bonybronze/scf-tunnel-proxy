@@ -22,9 +22,9 @@ def create_config(output, provider, endpoint, token, user, password, budget, rat
     if not 0 < budget <= 100000:
         raise ValueError("月预算需大于 0 且不超过 100000 元")
     node = {"provider": provider, "region": "my-" + provider, "url": endpoint, "token": token}
-    if provider == "custom":
+    if provider in {"custom", "edgeone", "esa", "volcengine"}:
         if rates is None or any(not 0 <= v < float("inf") for v in rates.values()):
-            raise ValueError("通用节点必须提供三项非负的实际单价；免费节点明确填写 0")
+            raise ValueError("该类型节点必须提供三项非负的实际单价；免费节点明确填写 0")
         node["rates"] = rates
     config = {"http_addr": "0.0.0.0:10800", "socks_addr": "0.0.0.0:10801",
               "dashboard_addr": "127.0.0.1:8081", "user": user, "password": password,
@@ -47,9 +47,9 @@ def main():
     if args.output.exists():
         parser.error("输出文件已存在，不会覆盖；请选择一个新文件")
     print("cloudproxy 配置向导：请先部署兼容协议 2 的节点。此向导不创建云资源。")
-    provider = input("上游类型 cloudflare / tencent / custom [custom]: ").strip() or "custom"
-    if provider not in {"cloudflare", "tencent", "custom"}:
-        parser.error("请选择 cloudflare、tencent 或 custom")
+    provider = input("上游类型 cloudflare / tencent / edgeone / esa / volcengine / custom [custom]: ").strip() or "custom"
+    if provider not in {"cloudflare", "tencent", "edgeone", "esa", "volcengine", "custom"}:
+        parser.error("不支持的上游类型")
     endpoint = input("已部署节点的 WSS 地址: ").strip()
     token = getpass.getpass("节点令牌（不回显）: ")
     user = input("代理账号 [cloudproxy]: ").strip() or "cloudproxy"
@@ -59,7 +59,7 @@ def main():
     try:
         budget = float(input("每月本地费用保护上限，单位元 [8]: ").strip() or "8")
         rates = None
-        if provider == "custom":
+        if provider in {"custom", "edgeone", "esa", "volcengine"}:
             print("以下是本地估算模型，不是平台报价；免费节点三项均填 0。")
             rates = {key: float(input(label)) for key, label in [
                 ("compute_yuan_per_second", "计算费（元/连接秒）: "),

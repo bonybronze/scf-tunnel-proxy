@@ -22,6 +22,16 @@ class ConfigureTests(unittest.TestCase):
                 configure.create_config(path,"custom","wss://example.org/tunnel","other","user","test-password",8,rates)
             self.assertEqual(path.read_bytes(),before)
 
+    def test_native_compatible_providers_require_explicit_rates(self):
+        rates={"compute_yuan_per_second":0,"traffic_yuan_per_gb":0,"request_yuan":0}
+        with tempfile.TemporaryDirectory() as directory:
+            for provider in ["edgeone","esa","volcengine"]:
+                path=Path(directory)/(provider+".json")
+                configure.create_config(path,provider,"wss://example.org/tunnel","node-token","user","test-password",8,rates)
+                self.assertEqual(json.loads(path.read_text())["nodes"][0]["provider"],provider)
+                with self.assertRaises(ValueError):
+                    configure.create_config(Path(directory)/(provider+"-missing.json"),provider,"wss://example.org/tunnel","node-token","user","test-password",8,None)
+
     def test_rejects_missing_cost_model_and_unsafe_url(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"agent.json"

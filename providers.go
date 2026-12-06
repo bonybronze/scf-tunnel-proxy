@@ -42,7 +42,7 @@ func (n nodeConfig) provider() string {
 }
 func (n nodeConfig) knownProvider() bool {
 	switch n.provider() {
-	case "tencent", "cloudflare", "edgeone", "esa", "custom":
+	case "tencent", "cloudflare", "edgeone", "esa", "volcengine", "custom":
 		return true
 	}
 	return false

@@ -1,0 +1,10 @@
+{
+  "name": "cloudproxy-native-node-ws",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Experimental native Node.js WebSocket/TCP node for compatible cloud runtimes",
+  "main": "src/index.js",
+  "scripts": { "start": "node src/index.js", "test": "node --test test/*.test.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": { "ipaddr.js": "2.5.0", "ws": "8.23.1" }
+}

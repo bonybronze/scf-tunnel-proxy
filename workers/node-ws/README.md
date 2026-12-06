@@ -1,0 +1,41 @@
+# 通用 Node.js 原生 WebSocket/TCP 节点（实验适配）
+
+该实现用于支持完整 Node.js 运行时的云产品，例如阿里云 ESA 云函数、火山引擎 veFaaS。它不是 V8 纯边缘函数的实现，也不能把 HTTP `fetch` 变成通用 TCP 代理。
+
+## 本地验证
+
+```bash
+npm ci
+npm test
+PORT=9000 npm start
+```
+
+`GET /health` 只返回本地运行状态。`/tunnel` 使用协议 2，要求 `X-Tunnel-Token` 和 `X-Tunnel-Target`，成功先返回 `{"ok":true}`，随后用二进制 WebSocket 帧转发 TCP；文本 `EOF` 表示半关闭。
+
+- 环境变量：`CLOUD_PROXY_TOKEN`（也兼容 `CLOUDPROXY_NODE_TOKEN`）、`PORT`。
+- 拒绝私网、回环、保留、Fake-IP、组播及文档地址。
+- 单次连接默认最长 7200 秒、空闲 120 秒、上下行合计 128 MiB；平台自身更短的限制优先。
+- 同一 WebSocket 固定使用同一条目标 socket，不重放应用数据，不迁移连接。
+- 依赖锁定 `ws` 与 `ipaddr.js`，提交前运行 `npm audit` 和测试。
+
+## 优雅接入方式
+
+| 平台 | 使用方式 | 必须验证的边界 |
+| --- | --- | --- |
+| 阿里 ESA 云函数 | 使用原生 `http.createServer` 导出 server；按官方 Node.js 文档部署 | 网关是否转发 WebSocket upgrade、单请求寿命、实际套餐费用。ESA 纯边缘函数不适用 |
+| 火山 veFaaS | 使用 `npm start`，监听平台提供的 `PORT`；配置 API 网关与函数变量 | 网关 WebSocket 支持、冷启动、公网出流量、API 网关费用。火山纯边缘函数不适用 |
+
+不要把纯边缘函数每日调用额度误算为云函数或 veFaaS 的免费代理额度。费用模型由实际套餐决定，在 cloudproxy 设置中填写真实费率；免费才明确填 0。
+
+## 验收与额度
+
+真实 HTTPS/SOCKS5 验证会消耗调用次数，不能作为高频健康检查。默认只做两次小流量验收；并发验证必须显式选择，超时和非法目标使用本地模拟。部署成功、本地编译或 WebSocket 握手都不能单独证明 TCP 业务可用。
+
+相关官方文档：
+
+- [ESA 原生 Node.js 服务](https://help.aliyun.com/zh/edge-security-acceleration/esa/user-guide/node)
+- [ESA 云函数](https://help.aliyun.com/zh/edge-security-acceleration/esa/user-guide/cloud-function)
+- [veFaaS 静态站点与 CLI 部署](https://www.volcengine.com/docs/6662/760348)
+- [veFaaS 按量计费](https://docs.volcengine.com/docs/vefaas/pay-as-you-go-27?lang=zh)
+
+目前该适配器只完成本地协议验证，尚未宣称任一云端平台已经通过真实代理验收。
