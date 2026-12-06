@@ -64,10 +64,14 @@ esa-cli deploy
 
 2026-12-06 实测：`esa-cli` 会把官方 Node/Express 入口部署为 V8 边缘函数，不能解析 `node:http`/`node:net`。固定目标的 Next.js 探针虽然编译成功，但「本地上传」流水线最终只寻找静态资源或边缘函数 JS，未生成 Region 计算版本。因此当前没有 ESA 原始 TCP 或 WebSocket 可用证据；不能把 `.next` 错配成静态目录来绕过。Region 计算必须走明确支持它的入口并另行验收。
 
+边缘容器虽然能运行完整 Node 容器，但当前控制台要求企业版且带宽大于 100G，不属于当前免费账号的可行替代方案。现阶段成本最低的验证路径是绑定 GitHub、通过 Git 导入 Next.js 探针并验证 Region 计算；授权应只选择目标仓库，不授予全部仓库。
+
 目前可在设置中选择「阿里云 ESA · 兼容节点」，用于登记已经独立实现协议 2 的端点。需要填写真实费率；确认免费套餐后才能填 0。未来如验证原生函数 API，应按 Cloudflare 的方式补齐目标地址校验、建连确认、二进制转发和 EOF，而不是用 HTTP `fetch` 模拟 TCP。
 
 ## 火山引擎 veFaaS 评估
 
-完整运行时 `native-node20/v1` 可以使用 `workers/node-ws` 的 `./run.sh` 启动。2026-12-06 已通过真实函数调用取得 `/health` 的 `{"status":"ok","protocol":2}`，证明所部署代码和 Native Node.js HTTP 服务正常运行；但 APIG 服务角色和公网网关尚未完成，因此 **公网 WebSocket upgrade、协议 2、真实 HTTPS、SOCKS5 均未通过验收，不能选作可用节点**。
+完整运行时 `native-node20/v1` 可以使用 `workers/node-ws` 的 `./run.sh` 启动。2026-12-06 已通过真实函数调用取得 `/health` 的 `{"status":"ok","protocol":2}`，并在云端实例内通过固定目标 `example.com:443` 的证书校验、取得 `HTTP/1.1 200 OK`，证明 Native Node.js HTTP 服务和原始 TCP/TLS 出站可用。该探测不转发用户流量，也不等于公网代理验收。
+
+APIG 服务角色已授权，但 Serverless 网关创建被「余额及可用代金券不足 100 元」拒绝；控制台确认价格为 0.009 元/小时 + 0.8 元/GB，未创建成功、未产生该网关配置费。因此 **公网 WebSocket upgrade、协议 2、真实 HTTPS、SOCKS5 均未通过验收，不能选作可用节点**。
 
 veFaaS 的调用、CPU/内存执行时长、公网出流量和 API 网关费用是独立计费范围，不是纯边缘函数免费额度。弹性实例按请求执行时长计费；评估配置为 512 MiB / 0.25 vCPU、0–2 台、无预留实例。接入前必须按账号实际价格填写显式费率。参考[函数按量计费](https://www.volcengine.com/docs/6662/1269135)和 [API 网关实例类型](https://www.volcengine.com/docs/6569/85693)。
