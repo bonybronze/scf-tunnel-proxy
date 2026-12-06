@@ -1,0 +1,5 @@
+{
+  "name": "cloudproxy-esa-region-eval",
+  "installCommand": "npm ci",
+  "buildCommand": "npm run build"
+}
