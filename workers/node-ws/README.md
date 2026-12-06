@@ -38,4 +38,4 @@ PORT=9000 npm start
 - [veFaaS 静态站点与 CLI 部署](https://www.volcengine.com/docs/6662/760348)
 - [veFaaS 按量计费](https://docs.volcengine.com/docs/vefaas/pay-as-you-go-27?lang=zh)
 
-目前该适配器只完成本地协议验证，尚未宣称任一云端平台已经通过真实代理验收。
+2026-12-06 状态：本地协议与默认 TCP 连接路径已通过测试；veFaaS Native Node.js 函数已通过真实 `/health` 调用，但公网 WebSocket/TCP 尚未验收。ESA 的 CLI 与本地上传 Node 入口均未进入 Region 计算。尚未宣称任一云端平台已经通过真实代理验收。

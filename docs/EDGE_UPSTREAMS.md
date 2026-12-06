@@ -62,4 +62,12 @@ esa-cli deploy
 
 站点函数需要绑定已经接入 ESA 的域名/路由；临时 Pages 预览地址有访问 Token 与有效期限制。部署 HTTP 函数不代表实现了本系统的 WSS/TCP 协议。ESA 的四层代理是企业版能力，也不能当作免费函数的替代。
 
+2026-12-06 实测：`esa-cli` 会把官方 Node/Express 入口部署为 V8 边缘函数，不能解析 `node:http`/`node:net`。固定目标的 Next.js 探针虽然编译成功，但「本地上传」流水线最终只寻找静态资源或边缘函数 JS，未生成 Region 计算版本。因此当前没有 ESA 原始 TCP 或 WebSocket 可用证据；不能把 `.next` 错配成静态目录来绕过。Region 计算必须走明确支持它的入口并另行验收。
+
 目前可在设置中选择「阿里云 ESA · 兼容节点」，用于登记已经独立实现协议 2 的端点。需要填写真实费率；确认免费套餐后才能填 0。未来如验证原生函数 API，应按 Cloudflare 的方式补齐目标地址校验、建连确认、二进制转发和 EOF，而不是用 HTTP `fetch` 模拟 TCP。
+
+## 火山引擎 veFaaS 评估
+
+完整运行时 `native-node20/v1` 可以使用 `workers/node-ws` 的 `./run.sh` 启动。2026-12-06 已通过真实函数调用取得 `/health` 的 `{"status":"ok","protocol":2}`，证明所部署代码和 Native Node.js HTTP 服务正常运行；但 APIG 服务角色和公网网关尚未完成，因此 **公网 WebSocket upgrade、协议 2、真实 HTTPS、SOCKS5 均未通过验收，不能选作可用节点**。
+
+veFaaS 的调用、CPU/内存执行时长、公网出流量和 API 网关费用是独立计费范围，不是纯边缘函数免费额度。弹性实例按请求执行时长计费；评估配置为 512 MiB / 0.25 vCPU、0–2 台、无预留实例。接入前必须按账号实际价格填写显式费率。参考[函数按量计费](https://www.volcengine.com/docs/6662/1269135)和 [API 网关实例类型](https://www.volcengine.com/docs/6569/85693)。

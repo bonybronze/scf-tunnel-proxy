@@ -9,6 +9,7 @@
 - 拒绝把旧 SCF 域名误配为 EdgeOne 会话节点，保留自定义域名兼容性与私有配置。
 - 修复实际建连仍使用旧静态 Cookie 而忽略刷新文件的问题，新增真实连接回归测试。
 - 新增通用 Node.js 原生 WebSocket/TCP 实验适配器及火山 veFaaS 节点类型；区分 ESA/火山纯边缘函数与完整运行时，真实云端可用性仍需单独验收。
+- 修复 Node 适配器默认路径重复解析目标、建连完成前误报 ready 和下行超限未捕获的问题；增加 veFaaS 启动脚本、真实连接回归测试及 ESA 固定目标 Region 探针。
 
 - 明确 Cloudflare、EdgeOne 与 ESA 三大免费上游方向，在设置中列出各自额度、限制与部署指南。
 - 新增 EdgeOne Makers Agents 原生上游：会话粘性、后台建连、SSE 二进制下行、重复上行、EOF 与私网目标拒绝；移除不兼容的 WebSocket 和无状态会话实验路线。
