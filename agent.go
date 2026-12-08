@@ -328,10 +328,22 @@ func (p *provider) dialTunnel(ctx context.Context, network, address string) (con
 			break
 		}
 		tried[n] = true
-		if n.provider() == "cloudflare" {
-			if e := p.daily.reserve(n.quotaGroup(), p.config().dailyLimit()); e != nil {
-				return nil, e
+		if e := p.daily.reserve(n.quotaGroup(), p.config().dailyLimit()); e != nil {
+			if errors.Is(e, errQuotaExhausted) {
+				// Another connection may have consumed the last slot after
+				// selection. Retire this account for the attempt and try a
+				// different quota group instead of failing the whole request.
+				p.mu.Lock()
+				for _, candidate := range p.nodes {
+					if candidate.quotaGroup() == n.quotaGroup() {
+						tried[candidate] = true
+					}
+				}
+				p.mu.Unlock()
+				last = e
+				continue
 			}
+			return nil, e
 		}
 		charge, e := p.meter.beginWithRates(n.rates())
 		if e != nil {
