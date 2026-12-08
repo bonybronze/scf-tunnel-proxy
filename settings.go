@@ -18,18 +18,19 @@ import (
 )
 
 type runtimeSettings struct {
-	Logging      *logConfig   `json:"logging,omitempty"`
-	NodeNetwork  string       `json:"node_network,omitempty"`
-	User         string       `json:"user"`
-	Password     string       `json:"password,omitempty"`
-	Budget       float64      `json:"monthly_limit_yuan"`
-	Allow        []string     `json:"target_allow"`
-	Deny         []string     `json:"target_deny"`
-	Ports        []int        `json:"target_ports"`
-	Strategy     string       `json:"routing_strategy"`
-	PaidDisabled bool         `json:"paid_fallback_disabled"`
-	CFDaily      int          `json:"cloudflare_daily_limit"`
-	Nodes        []nodeConfig `json:"nodes"`
+	Logging         *logConfig   `json:"logging,omitempty"`
+	NodeNetwork     string       `json:"node_network,omitempty"`
+	User            string       `json:"user"`
+	Password        string       `json:"password,omitempty"`
+	ManagementToken string       `json:"management_token,omitempty"`
+	Budget          float64      `json:"monthly_limit_yuan"`
+	Allow           []string     `json:"target_allow"`
+	Deny            []string     `json:"target_deny"`
+	Ports           []int        `json:"target_ports"`
+	Strategy        string       `json:"routing_strategy"`
+	PaidDisabled    bool         `json:"paid_fallback_disabled"`
+	CFDaily         int          `json:"cloudflare_daily_limit"`
+	Nodes           []nodeConfig `json:"nodes"`
 }
 
 func (c agentConfig) settingsPath() string {
@@ -50,7 +51,7 @@ func settingsFrom(c agentConfig) runtimeSettings {
 	if network == "" {
 		network = "auto"
 	}
-	return runtimeSettings{Logging: &options, NodeNetwork: network, User: c.User, Password: c.Password, Budget: c.Budget, Allow: c.TargetAllow, Deny: c.TargetDeny, Ports: c.TargetPorts, Strategy: c.Strategy, PaidDisabled: c.PaidDisabled, CFDaily: c.dailyLimit(), Nodes: c.Nodes}
+	return runtimeSettings{Logging: &options, NodeNetwork: network, User: c.User, Password: c.Password, ManagementToken: c.ManagementToken, Budget: c.Budget, Allow: c.TargetAllow, Deny: c.TargetDeny, Ports: c.TargetPorts, Strategy: c.Strategy, PaidDisabled: c.PaidDisabled, CFDaily: c.dailyLimit(), Nodes: c.Nodes}
 }
 func applySettings(c agentConfig, s runtimeSettings) agentConfig {
 	if s.Logging != nil {
@@ -61,6 +62,7 @@ func applySettings(c agentConfig, s runtimeSettings) agentConfig {
 	}
 	c.User = s.User
 	c.Password = s.Password
+	c.ManagementToken = s.ManagementToken
 	c.Budget = s.Budget
 	c.TargetAllow = s.Allow
 	c.TargetDeny = s.Deny
@@ -98,11 +100,14 @@ func validateSettings(s runtimeSettings) error {
 	if strings.TrimSpace(s.User) == "" || len(s.User) > 128 || strings.ContainsAny(s.User, ":\r\n") || len(s.Password) < 8 || len(s.Password) > 255 {
 		return fmt.Errorf("账号不能为空且不能含冒号；密码需为 8–255 字节")
 	}
+	if s.ManagementToken != "" && (len(s.ManagementToken) < 32 || len(s.ManagementToken) > 256 || strings.ContainsAny(s.ManagementToken, " \t\r\n\x00")) {
+		return fmt.Errorf("后台管理 Key 需为 32–256 字节且不能包含空白字符")
+	}
 	if s.Budget <= 0 || s.Budget > 100000 || math.IsNaN(s.Budget) || math.IsInf(s.Budget, 0) {
 		return fmt.Errorf("月预算需大于 0，且不超过 100000 元")
 	}
-	if s.Strategy != "free_first" && s.Strategy != "round_robin" {
-		return fmt.Errorf("请选择免费优先或轮换调度")
+	if s.Strategy != "quota_aware" && s.Strategy != "round_robin" && s.Strategy != "free_first" {
+		return fmt.Errorf("请选择按账号额度粘性优先或每个新连接轮换")
 	}
 	if s.CFDaily < 0 || s.CFDaily > 100000 {
 		return fmt.Errorf("Cloudflare 本地每日限额需为 0–100000")
@@ -126,17 +131,11 @@ func validateSettings(s runtimeSettings) error {
 		if n.AccessCookieFile != "" && (len(n.AccessCookieFile) > 1024 || !filepath.IsAbs(n.AccessCookieFile)) {
 			return fmt.Errorf("预览 Cookie 文件必须使用绝对路径")
 		}
-		if n.provider() == "edgeone" && strings.Contains(strings.ToLower(u.Hostname()), ".scf.") {
-			return fmt.Errorf("EdgeOne 会话节点不能使用旧 SCF 地址；请使用 Agent 项目地址")
-		}
-		if !n.knownProvider() {
-			return fmt.Errorf("不支持的节点平台")
-		}
-		if n.needsExplicitRates() && n.Rates == nil {
-			return fmt.Errorf("其他平台节点必须填写自己的费用模型，不能默认为免费")
+		if n.Provider != "" && n.Provider != cloudflareProvider {
+			return fmt.Errorf("仅支持 Cloudflare 节点；请删除旧平台节点或重新部署为 Worker")
 		}
 		if n.Rates != nil && !n.Rates.valid() {
-			return fmt.Errorf("节点计费单价必须为有限的非负数")
+			return fmt.Errorf("旧版节点单价字段必须为有限的非负数")
 		}
 	}
 	if len(s.Allow)+len(s.Deny) > 400 || len(s.Ports) > 128 {
@@ -229,6 +228,9 @@ func (p *provider) saveSettings(s runtimeSettings) error {
 	if s.Password == "" {
 		s.Password = current.Password
 	}
+	if s.ManagementToken == "" {
+		s.ManagementToken = current.ManagementToken
+	}
 	for i := range s.Nodes {
 		if s.Nodes[i].Token == "" || s.Nodes[i].AccessCookie == "" || s.Nodes[i].AccessCookieFile == "" {
 			for _, old := range current.Nodes {
@@ -309,6 +311,49 @@ func (p *provider) saveSettings(s runtimeSettings) error {
 	}
 	return nil
 }
+func validManagementToken(c agentConfig, authorization string) bool {
+	parts := strings.Fields(authorization)
+	return len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && c.ManagementToken != "" && subtle.ConstantTimeCompare([]byte(parts[1]), []byte(c.ManagementToken)) == 1
+}
+
+func authorizeManagementMutation(w http.ResponseWriter, r *http.Request, csrf string) bool {
+	if csrf == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(csrf)) != 1 {
+		http.Error(w, "请刷新配置页后重试", http.StatusForbidden)
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host != r.Host {
+			http.Error(w, "跨站配置请求已拒绝", http.StatusForbidden)
+			return false
+		}
+	}
+	return true
+}
+
+func (p *provider) managementTokenHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/management-token" && r.Method == http.MethodGet {
+		token := p.config().ManagementToken
+		json.NewEncoder(w).Encode(map[string]any{"management_token": token, "management_token_set": token != ""})
+		return
+	}
+	if r.URL.Path != "/api/management-token/reset" || r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !authorizeManagementMutation(w, r, p.csrf) {
+		return
+	}
+	s := settingsFrom(p.config())
+	s.ManagementToken = newCSRF()
+	if err := p.saveSettings(s); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"management_token": s.ManagementToken, "management_token_set": true, "reset": true})
+}
+
 func (p *provider) settingsHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		c := p.config()
@@ -319,23 +364,15 @@ func (p *provider) settingsHandler(w http.ResponseWriter, r *http.Request) {
 			s.Nodes[i].Token = ""
 			s.Nodes[i].AccessCookie = ""
 		}
-		json.NewEncoder(w).Encode(map[string]any{"settings": s, "csrf_token": p.csrf, "password_set": true, "note": "保存即时生效；已有 TCP 连接保持不变。Cloudflare 限额仅统计本入口，不代表账号剩余额度。"})
+		json.NewEncoder(w).Encode(map[string]any{"settings": s, "csrf_token": p.csrf, "password_set": true, "management_token_set": c.ManagementToken != "", "note": "保存即时生效；已有 TCP 连接保持不变。Cloudflare 限额仅统计本入口，不代表账号剩余额度。"})
 		return
 	}
 	if r.Method != "POST" {
 		http.Error(w, "Method not allowed", 405)
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(p.csrf)) != 1 || p.csrf == "" {
-		http.Error(w, "请刷新配置页后重试", 403)
+	if !authorizeManagementMutation(w, r, p.csrf) {
 		return
-	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, e := url.Parse(origin)
-		if e != nil || u.Host != r.Host {
-			http.Error(w, "跨站配置请求已拒绝", 403)
-			return
-		}
 	}
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		http.Error(w, "JSON required", 415)

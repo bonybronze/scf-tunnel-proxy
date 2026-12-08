@@ -64,28 +64,28 @@ func TestExplicitEmptyPoolCanStartAndBeConfigured(t *testing.T) {
 	if stats := empty.stats(); stats["readiness"] != "blocked" || stats["eligible_nodes"] != 0 || empty.next(nil) != nil {
 		t.Fatal("empty pool was eligible for forwarding")
 	}
-	s.Nodes = []nodeConfig{{Provider: "custom", Region: "new", URL: "wss://node.example/tunnel", Token: "test-node-token", Rates: &costRates{}}}
+	s.Nodes = []nodeConfig{{Provider: "cloudflare", Region: "new", URL: "wss://node.example/tunnel", Token: "test-node-token", QuotaGroup: "account-a"}}
 	if w := settingsRequest(t, dashboardHandler(reloaded, empty), reloaded, s, empty.csrf, ""); w.Code != 200 || empty.next(nil) == nil {
 		t.Fatalf("could not configure a compatible node: %d %s", w.Code, w.Body.String())
 	}
 }
 
-func TestEdgeProviderSettingsRequireExplicitRates(t *testing.T) {
+func TestNonCloudflareProviderIsRejected(t *testing.T) {
 	_, p := setupTest(t)
 	s := editableSettings(p)
-	for _, name := range []string{"edgeone", "esa"} {
+	for _, name := range []string{"tencent", "edgeone", "esa", "volcengine", "custom"} {
 		s.Nodes[0].Provider = name
-		s.Nodes[0].Rates = nil
 		if err := validateSettings(s); err == nil {
-			t.Fatalf("%s accepted without rates", name)
+			t.Fatalf("%s accepted after Cloudflare-only rewrite", name)
 		}
-		s.Nodes[0].Rates = &costRates{}
-		if err := p.saveSettings(s); err != nil {
-			t.Fatal(err)
-		}
-		if n := p.next(nil); n == nil || n.provider() != name || !n.isFree() || n.failureScope() != name+":node.example" {
-			t.Fatalf("%s did not enter the compatible node pool", name)
-		}
+	}
+	s.Nodes[0].Provider = cloudflareProvider
+	s.Nodes[0].QuotaGroup = "account-a"
+	if err := p.saveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if n := p.next(nil); n == nil || n.provider() != cloudflareProvider || !n.isFree() || n.failureScope() != cloudflareProvider+":account-a" {
+		t.Fatal("Cloudflare node did not enter the pool with its quota scope")
 	}
 }
 func TestSettingsPrivateAuthenticatedAndCSRFSafe(t *testing.T) {
@@ -169,7 +169,7 @@ func TestInvalidSettingsCannotChangeConfigOrLedger(t *testing.T) {
 	s = editableSettings(p)
 	s.Nodes[0].Provider = "custom"
 	if p.saveSettings(s) == nil {
-		t.Fatal("custom billing defaulted to free")
+		t.Fatal("non-Cloudflare provider accepted")
 	}
 	s = editableSettings(p)
 	s.CFDaily = 100001
@@ -200,7 +200,7 @@ func TestConfigChangesDoNotRaceLiveStatsAndAuth(t *testing.T) {
 	}
 	wg.Wait()
 }
-func TestFreeProviderUsesDailyQuotaNotTencentCompute(t *testing.T) {
+func TestCloudflareUsesDailyQuotaNotLocalBudget(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	m, e := openMeter(path, .0001)
 	if e != nil {
@@ -216,7 +216,7 @@ func TestFreeProviderUsesDailyQuotaNotTencentCompute(t *testing.T) {
 	lease.progress(time.Hour, 1<<20)
 	lease.finish(time.Hour, 1<<20)
 	if m.snapshot().Estimated != 0 {
-		t.Fatal("Tencent compute applied to Cloudflare")
+		t.Fatal("paid compute applied to Cloudflare")
 	}
 	q, e := openDailyQuota(filepath.Join(t.TempDir(), "daily.json"))
 	if e != nil {
@@ -248,23 +248,26 @@ func TestFreeProviderUsesDailyQuotaNotTencentCompute(t *testing.T) {
 		t.Fatal("UTC day did not roll")
 	}
 }
-func TestPaidFallbackSwitchAndFreeFirstSelection(t *testing.T) {
+func TestQuotaAwareSelectionBalancesCloudflareAccounts(t *testing.T) {
 	_, p := setupTest(t)
-	p.nodes = append(p.nodes, &nodeState{nodeConfig: nodeConfig{Provider: "cloudflare", Region: "cf", URL: "wss://worker.example/tunnel"}})
-	free := p.next(map[*nodeState]bool{})
-	if free == nil || free.provider() != "cloudflare" {
-		t.Fatal("free not preferred")
-	}
+	p.nodes = append(p.nodes, &nodeState{nodeConfig: nodeConfig{Provider: cloudflareProvider, Region: "cf-b", URL: "wss://worker-b.example/tunnel", QuotaGroup: "account-b"}})
 	cfg := p.config()
-	cfg.PaidDisabled = true
+	cfg.Strategy = "quota_aware"
+	cfg.PaidDisabled = true // retained compatibility field must not affect CF-only pools
 	p.configValue.Store(&cfg)
-	if p.next(map[*nodeState]bool{free: true}) != nil {
-		t.Fatal("paid fallback bypassed disabled switch")
+	for i := 0; i < 3; i++ {
+		if err := p.daily.reserve(p.nodes[0].quotaGroup(), cfg.dailyLimit()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cfg.PaidDisabled = false
+	if n := p.next(map[*nodeState]bool{}); n != p.nodes[1] {
+		t.Fatal("quota-aware scheduling did not prefer the account with more headroom")
+	}
+	cfg.Strategy = "round_robin"
 	p.configValue.Store(&cfg)
-	if n := p.next(map[*nodeState]bool{free: true}); n == nil || n.provider() != "tencent" {
-		t.Fatal("paid fallback unavailable")
+	first, second := p.next(map[*nodeState]bool{}), p.next(map[*nodeState]bool{})
+	if first == nil || second == nil || first == second {
+		t.Fatal("round-robin did not rotate new connections")
 	}
 	// No response bodies or secret values are included in snapshots.
 	r := httptest.NewRequest("GET", "/settings.js", nil)
@@ -277,7 +280,7 @@ func TestPaidFallbackSwitchAndFreeFirstSelection(t *testing.T) {
 	}
 }
 
-func TestUnsupportedFreeProviderFallsBackAndCachesCapability(t *testing.T) {
+func TestUnsupportedCloudflareFallsBackToAnotherAccount(t *testing.T) {
 	_, p := setupTest(t)
 	defer p.shutdown()
 	var freeCalls atomic.Int64
@@ -323,7 +326,7 @@ func TestUnsupportedFreeProviderFallsBackAndCachesCapability(t *testing.T) {
 	}
 }
 
-func TestFreeTargetFailureMayUseAllowedPaidFallback(t *testing.T) {
+func TestCloudflareTargetFailureUsesAnotherAccount(t *testing.T) {
 	_, p := setupTest(t)
 	defer p.shutdown()
 	free := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -335,7 +338,7 @@ func TestFreeTargetFailureMayUseAllowedPaidFallback(t *testing.T) {
 		ws.WriteJSON(dialAck{Error: "target", Detail: "network path timeout"})
 	}))
 	defer free.Close()
-	p.nodes = append([]*nodeState{{nodeConfig: nodeConfig{Provider: "cloudflare", Region: "cf", URL: "ws" + free.URL[4:]}}}, p.nodes...)
+	p.nodes = append([]*nodeState{{nodeConfig: nodeConfig{Provider: cloudflareProvider, Region: "cf", URL: "ws" + free.URL[4:], QuotaGroup: "account-a"}}}, p.nodes...)
 	listener, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
@@ -358,10 +361,10 @@ func TestFreeTargetFailureMayUseAllowedPaidFallback(t *testing.T) {
 	}
 }
 
-func TestExhaustedPaidBudgetStillAllowsFreeNodeInRoundRobin(t *testing.T) {
+func TestExhaustedCloudflareAccountUsesAnotherAccount(t *testing.T) {
 	_, p := setupTest(t)
 	defer p.shutdown()
-	free := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, e := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if e != nil {
 			return
@@ -374,21 +377,24 @@ func TestExhaustedPaidBudgetStillAllowsFreeNodeInRoundRobin(t *testing.T) {
 			}
 		}
 	}))
-	defer free.Close()
-	p.nodes = append(p.nodes, &nodeState{nodeConfig: nodeConfig{Provider: "cloudflare", Region: "cf", URL: "ws" + free.URL[4:]}})
-	c := p.config()
-	c.Strategy = "round_robin"
-	p.configValue.Store(&c)
-	p.meter.mu.Lock()
-	p.meter.limit = .0001
-	p.meter.state.Estimated = .0001
-	p.meter.mu.Unlock()
-	conn, e := p.dial(context.Background(), "tcp", "public.example:443")
-	if e != nil {
-		t.Fatal("paid cap blocked available free node", e)
+	defer ok.Close()
+	p.nodes = []*nodeState{
+		{nodeConfig: nodeConfig{Provider: cloudflareProvider, Region: "a", URL: "ws" + ok.URL[4:], QuotaGroup: "account-a"}},
+		{nodeConfig: nodeConfig{Provider: cloudflareProvider, Region: "b", URL: "ws" + ok.URL[4:], QuotaGroup: "account-b"}},
 	}
-	conn.Close()
-	if p.success.Load() != 1 || p.rejectedBudget.Load() != 1 || p.meter.snapshot().Estimated != .0001 {
-		t.Fatal("free fallback incorrectly charged Tencent budget")
+	c := p.config()
+	c.Strategy = "quota_aware"
+	one := 1
+	c.CFDaily = &one
+	p.configValue.Store(&c)
+	for i := 0; i < 2; i++ {
+		conn, e := p.dial(context.Background(), "tcp", "public.example:443")
+		if e != nil {
+			t.Fatalf("attempt %d: an exhausted account blocked the other account: %v", i+1, e)
+		}
+		conn.Close()
+	}
+	if p.success.Load() != 2 || p.daily.snapshot()["account-a"].Used != 1 || p.daily.snapshot()["account-b"].Used != 1 {
+		t.Fatal("daily quota was not isolated per Cloudflare account")
 	}
 }

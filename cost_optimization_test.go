@@ -222,33 +222,3 @@ func TestMeterSeparatesUsageFromPendingReserve(t *testing.T) {
 		t.Fatal("reserve not released")
 	}
 }
-func TestBillCacheScopeStalenessAndInvalidData(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "bill.json")
-	if readCloudBill(path)["available"] != false {
-		t.Fatal("missing bill shown as zero")
-	}
-	now := time.Now()
-	month := now.In(time.FixedZone("CST", 28800)).Format("2006-01")
-	b := cloudBill{Month: month, SCFTotal: 3.5, Updated: now, Scope: "account_scf"}
-	write := func() { raw, _ := json.Marshal(b); os.WriteFile(path, raw, 0600) }
-	write()
-	if s := readCloudBill(path); s["available"] != true || s["stale"] != false || s["scope"] != "account_scf" || s["scf_total_yuan"] != 3.5 {
-		t.Fatal("bill cache not displayed correctly")
-	}
-	b.Updated = now.Add(-3 * time.Hour)
-	write()
-	if readCloudBill(path)["stale"] != true {
-		t.Fatal("stale bill not identified")
-	}
-	b.Month = "2000-01"
-	write()
-	if readCloudBill(path)["available"] != false {
-		t.Fatal("past bill displayed as current")
-	}
-	b.Month = month
-	b.SCFTotal = -1
-	write()
-	if readCloudBill(path)["available"] != false {
-		t.Fatal("negative bill accepted")
-	}
-}

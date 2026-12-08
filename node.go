@@ -70,8 +70,8 @@ func nodeHandler(token string, allowPrivate bool) http.Handler {
 		var ws *websocket.Conn
 		var e error
 		if r.Header.Get("X-Tunnel-Protocol") == "2" {
-			// Report target errors inside an established WebSocket. SCF rewrites a
-			// pre-upgrade HTTP error as a platform handshake failure (500/430).
+			// Report target errors inside an established WebSocket. A platform may
+			// rewrite a pre-upgrade HTTP error as a handshake failure instead.
 			ws, e = upgrade.Upgrade(w, r, nil)
 			if e != nil {
 				return

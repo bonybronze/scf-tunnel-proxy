@@ -60,7 +60,7 @@ type connectionRecord struct {
 type connectionContextKey struct{}
 
 func newConnectionLog(c agentConfig) *connectionLog {
-	secrets := []string{c.Password, c.Token}
+	secrets := []string{c.Password, c.Token, c.ManagementToken}
 	for _, n := range c.Nodes {
 		secrets = append(secrets, n.URL, n.Token, n.AccessCookie)
 	}
@@ -263,6 +263,8 @@ func dashboardHandler(c agentConfig, p *provider) http.Handler {
 	origin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/settings", p.settingsHandler)
+	mux.HandleFunc("/api/management-token", p.managementTokenHandler)
+	mux.HandleFunc("/api/management-token/reset", p.managementTokenHandler)
 	mux.HandleFunc("/dashboard.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		io.WriteString(w, dashboardJS)
@@ -322,7 +324,7 @@ func dashboardHandler(c agentConfig, p *provider) http.Handler {
 			return
 		}
 		user, pass, ok := r.BasicAuth()
-		if !hasSession && !(ok && validCredentials(c, user, pass)) {
+		if !hasSession && !validManagementToken(c, r.Header.Get("Authorization")) && !(ok && validCredentials(c, user, pass)) {
 			// Explicit Basic credentials remain supported for local health and API clients.
 			// Only challenge a client which already opted in to Basic authentication.
 			if ok {
@@ -331,7 +333,7 @@ func dashboardHandler(c agentConfig, p *provider) http.Handler {
 			http.Error(w, "Authentication required", 401)
 			return
 		}
-		if r.Method != "GET" && !(r.URL.Path == "/api/settings" && r.Method == "POST") {
+		if r.Method != "GET" && !((r.URL.Path == "/api/settings" || r.URL.Path == "/api/management-token/reset") && r.Method == "POST") {
 			w.Header().Set("Allow", "GET")
 			http.Error(w, "Method not allowed", 405)
 			return
@@ -376,7 +378,7 @@ func (w observedWriter) Write(p []byte) (int, error) {
 func (l *connectionLog) addSecrets(c agentConfig) {
 	l.secretsMu.Lock()
 	defer l.secretsMu.Unlock()
-	values := []string{c.Password, c.Token}
+	values := []string{c.Password, c.Token, c.ManagementToken}
 	for _, n := range c.Nodes {
 		values = append(values, n.URL, n.Token, n.AccessCookie)
 	}

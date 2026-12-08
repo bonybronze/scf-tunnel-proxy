@@ -71,32 +71,40 @@ func TestUnavailableNodesExplainExclusionsWithoutCloudCalls(t *testing.T) {
 	c, p := setupTest(t)
 	defer p.shutdown()
 	const address = "example.org:443"
-	p.nodes = []*nodeState{{nodeConfig: nodeConfig{Provider: "tencent", Disabled: true}}, {nodeConfig: nodeConfig{Provider: "cloudflare"}}}
+	p.nodes = []*nodeState{
+		{nodeConfig: nodeConfig{Provider: cloudflareProvider, Region: "a", QuotaGroup: "account-a"}},
+		{nodeConfig: nodeConfig{Provider: cloudflareProvider, Region: "b", QuotaGroup: "account-b"}},
+	}
 	release, err := p.targets.acquire(context.Background(), address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	release(nil)
-	p.targets.skipProvider(address, "cloudflare")
+	p.targets.skipProvider(address, "cloudflare:account-a")
+	p.targets.skipProvider(address, "cloudflare:account-b")
 	_, err = p.dial(context.Background(), "tcp", address)
-	if err == nil || !strings.Contains(err.Error(), "已停用节点 1 个") || !strings.Contains(err.Error(), "对此目标退避的平台节点 1 个") {
+	if err == nil || !strings.Contains(err.Error(), "对此目标退避的 Cloudflare 账号 2 个") {
 		t.Fatal("missing eligibility explanation", err)
 	}
 	if p.meter.snapshot().Calls != 0 || p.failed.Load() != 0 {
 		t.Fatal("eligibility check invoked or blamed node")
 	}
-	p.targets.providerSucceeded(address, "cloudflare")
+	p.nodes[0].Disabled = true
+	if reason := p.noEligibleReason(address); !strings.Contains(reason, "已停用节点 1 个") {
+		t.Fatal(reason)
+	}
+	p.nodes[0].Disabled = false
+	p.targets.providerSucceeded(address, "cloudflare:account-a")
+	p.targets.providerSucceeded(address, "cloudflare:account-b")
 	zero := 0
 	c.CFDaily = &zero
-	c.PaidDisabled = true
 	p.configValue.Store(&c)
-	p.nodes[0].Disabled = false
 	reason := p.noEligibleReason(address)
-	if !strings.Contains(reason, "付费回退被关闭的节点 1 个") || !strings.Contains(reason, "今日额度已用尽的节点 1 个") {
+	if !strings.Contains(reason, "今日额度已用尽的 Cloudflare 账号 2 个") {
 		t.Fatal(reason)
 	}
 	p.nodes[1].RetryAfter = time.Now().Add(time.Minute)
-	if !strings.Contains(p.noEligibleReason(address), "故障冷却节点 1 个") {
-		t.Fatal("cooldown not explained")
+	if reason = p.noEligibleReason(address); !strings.Contains(reason, "故障冷却节点 1 个") || !strings.Contains(reason, "今日额度已用尽的 Cloudflare 账号 1 个") {
+		t.Fatal(reason)
 	}
 }

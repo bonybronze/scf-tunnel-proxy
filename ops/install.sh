@@ -33,7 +33,7 @@ install -d -m 700 -o scftunnel -g scftunnel /var/lib/scf-tunnel-proxy
 install -d -m 755 /var/backups
 BACKUP_DIR=$(mktemp -d "/var/backups/cloudproxy-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 chmod 700 "$BACKUP_DIR"
-FILES=(/opt/scf-tunnel-proxy/scf-tunnel /opt/scf-tunnel-proxy/watchdog.py /opt/scf-tunnel-proxy/local_health.py /opt/scf-tunnel-proxy/billing_sync.py /etc/scf-tunnel-proxy/agent.json /etc/systemd/system/scf-tunnel-proxy.service /etc/systemd/system/scf-tunnel-proxy-watchdog.service /etc/systemd/system/scf-tunnel-proxy-watchdog.timer)
+FILES=(/opt/scf-tunnel-proxy/scf-tunnel /opt/scf-tunnel-proxy/watchdog.py /opt/scf-tunnel-proxy/local_health.py /etc/scf-tunnel-proxy/agent.json /etc/systemd/system/scf-tunnel-proxy.service /etc/systemd/system/scf-tunnel-proxy-watchdog.service /etc/systemd/system/scf-tunnel-proxy-watchdog.timer)
 for path in "${FILES[@]}"; do
   if [[ -f "$path" ]]; then mkdir -p "$BACKUP_DIR$(dirname "$path")"; cp -p "$path" "$BACKUP_DIR$path"; fi
 done
@@ -64,7 +64,7 @@ install -m 755 "$BINARY" /opt/scf-tunnel-proxy/.binary-new
 mv /opt/scf-tunnel-proxy/.binary-new /opt/scf-tunnel-proxy/scf-tunnel
 install -o root -g scftunnel -m 640 "$AGENT_CONFIG" /etc/scf-tunnel-proxy/.config-new
 mv /etc/scf-tunnel-proxy/.config-new /etc/scf-tunnel-proxy/agent.json
-for helper in watchdog.py local_health.py billing_sync.py; do install -m 755 "$OPS_DIR/$helper" "/opt/scf-tunnel-proxy/$helper"; done
+for helper in watchdog.py local_health.py; do install -m 755 "$OPS_DIR/$helper" "/opt/scf-tunnel-proxy/$helper"; done
 install -m 644 "$OPS_DIR/scf-tunnel-proxy.service" /etc/systemd/system/scf-tunnel-proxy.service
 cat > /etc/systemd/system/scf-tunnel-proxy-watchdog.service <<'SERVICE'
 [Unit]

@@ -2,10 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +12,14 @@ import (
 	"time"
 )
 
+// cloudproxy is Cloudflare-only. Every selectable node is a protocol-2 Worker;
+// the quota group identifies the Cloudflare account that owns the daily request
+// allowance. Keeping the group explicit is what makes multi-account scheduling
+// safe: two Workers from the same account must never be counted as two pools.
+const cloudflareProvider = "cloudflare"
+
+// costRates remains in the configuration and ledger for upgrade compatibility.
+// Cloudflare Workers Free is always zero-rated, so node rates are ignored.
 type costRates struct {
 	Compute float64 `json:"compute_yuan_per_second"`
 	Traffic float64 `json:"traffic_yuan_per_gb"`
@@ -30,81 +37,44 @@ func (r costRates) valid() bool {
 func (r costRates) estimate(d time.Duration, n int64) float64 {
 	return math.Max(0, d.Seconds())*r.Compute + float64(n)*2*r.Traffic/(1024*1024*1024) + r.Request
 }
-func (r costRates) window() float64 { return 30*r.Compute + 2*256*1024*r.Traffic/(1024*1024*1024) }
+func (r costRates) window() float64 {
+	return 30*r.Compute + 2*256*1024*r.Traffic/(1024*1024*1024)
+}
 func defaultRates() costRates {
 	return costRates{Compute: computeRate, Traffic: .8, Request: requestRate}
 }
-func (n nodeConfig) provider() string {
-	if n.Provider == "" {
-		return "tencent"
-	}
-	return n.Provider
-}
-func (n nodeConfig) knownProvider() bool {
-	switch n.provider() {
-	case "tencent", "cloudflare", "edgeone", "esa", "volcengine", "custom":
-		return true
-	}
-	return false
-}
-func (n nodeConfig) accessCookie() (string, error) {
-	if n.AccessCookieFile == "" {
-		return n.AccessCookie, nil
-	}
-	file, err := os.Open(n.AccessCookieFile)
-	if err != nil {
-		return "", fmt.Errorf("cannot read EdgeOne preview access cookie")
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, 4097))
-	if err != nil || len(raw) > 4096 {
-		return "", fmt.Errorf("invalid EdgeOne preview access cookie")
-	}
-	cookie := strings.TrimSpace(string(raw))
-	if strings.ContainsAny(cookie, "\r\n\x00") {
-		return "", fmt.Errorf("invalid EdgeOne preview access cookie")
-	}
-	return cookie, nil
-}
 
-func (n nodeConfig) needsExplicitRates() bool {
-	return n.provider() != "tencent" && n.provider() != "cloudflare"
-}
-func (n nodeConfig) rates() costRates {
-	if n.provider() == "cloudflare" {
-		return costRates{}
-	}
-	if n.Rates != nil {
-		return *n.Rates
-	}
-	return defaultRates()
-}
+// provider is intentionally constant. A non-Cloudflare provider name is
+// rejected by validateSettings during upgrade instead of being silently used.
+func (n nodeConfig) provider() string { return cloudflareProvider }
 
-// Scheduling depends on the configured cost model, not a vendor name.
-func (n nodeConfig) isFree() bool { return n.rates() == (costRates{}) }
+func (n nodeConfig) knownProvider() bool { return true }
 
-// Compatible endpoints on different hosts must not share failure exclusions.
+// Cloudflare is free. The meter still records attempts and bytes for the local
+// dashboard, but no node can consume the legacy paid budget.
+func (n nodeConfig) rates() costRates { return costRates{} }
+func (n nodeConfig) isFree() bool     { return true }
+
+// A quota group is one Cloudflare account. Target exclusions are scoped to the
+// account, so one account hitting a Worker restriction does not remove a
+// different account from the pool.
 func (n nodeConfig) failureScope() string {
-	if !n.needsExplicitRates() {
-		return n.provider()
-	}
-	u, err := url.Parse(n.URL)
-	if err != nil {
-		return n.provider() + ":" + n.URL
-	}
-	return n.provider() + ":" + u.Host
+	return cloudflareProvider + ":" + n.quotaGroup()
 }
 
 func (n nodeConfig) quotaGroup() string {
-	if n.QuotaGroup != "" {
-		return n.QuotaGroup
+	group := strings.TrimSpace(n.QuotaGroup)
+	if group == "" {
+		return cloudflareProvider
 	}
-	return "cloudflare"
+	return group
 }
 
 type providerTargetError struct{ detail string }
 
-func (e *providerTargetError) Error() string { return "provider cannot reach target: " + e.detail }
+func (e *providerTargetError) Error() string { return "Cloudflare cannot reach target: " + e.detail }
+
+var errQuotaExhausted = errors.New("Cloudflare daily request limit reached")
 
 type dailyUsage struct {
 	Day  string `json:"utc_day"`
@@ -124,7 +94,7 @@ func openDailyQuota(path string) (*dailyQuota, error) {
 		return nil, e
 	}
 	if e == nil && json.Unmarshal(raw, &q.groups) != nil {
-		return nil, fmt.Errorf("invalid provider daily quota ledger")
+		return nil, fmt.Errorf("invalid Cloudflare daily quota ledger")
 	}
 	if q.groups == nil {
 		q.groups = make(map[string]dailyUsage)
@@ -137,6 +107,31 @@ func (q *dailyQuota) available(group string, limit int) bool {
 	s := q.groups[group]
 	return limit > 0 && (s.Day != q.now().UTC().Format("2006-01-02") || s.Used < limit)
 }
+
+// used returns today's conservative attempt count for one Cloudflare account.
+func (q *dailyQuota) used(group string) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	s := q.groups[group]
+	if s.Day != q.now().UTC().Format("2006-01-02") {
+		return 0
+	}
+	return s.Used
+}
+
+// remaining is the local headroom for one account. It is an entry-side
+// estimate, not the account's remaining Cloudflare allowance.
+func (q *dailyQuota) remaining(group string, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	left := limit - q.used(group)
+	if left < 0 {
+		return 0
+	}
+	return left
+}
+
 func (q *dailyQuota) reserve(group string, limit int) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -147,7 +142,7 @@ func (q *dailyQuota) reserve(group string, limit int) error {
 		s = dailyUsage{Day: day}
 	}
 	if limit <= 0 || s.Used >= limit {
-		return fmt.Errorf("Cloudflare local daily request limit reached; no new free-node attempts")
+		return fmt.Errorf("%w for %s; no new Worker attempts", errQuotaExhausted, group)
 	}
 	s.Used++
 	q.groups[group] = s
@@ -160,7 +155,7 @@ func (q *dailyQuota) reserve(group string, limit int) error {
 	}
 	if e != nil {
 		q.groups[group] = old
-		return fmt.Errorf("cannot persist provider quota; cloud request not started")
+		return fmt.Errorf("cannot persist Cloudflare quota; cloud request not started")
 	}
 	return nil
 }

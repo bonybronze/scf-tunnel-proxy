@@ -6,9 +6,9 @@ Worker 通过 WebSocket 协议 2 接收入口的 TCP 字节流，用 `cloudflare
 
 Workers Free 的每日 100,000 次是**账号级入站请求限额**；WebSocket 初始 Upgrade 计一次请求，普通 WebSocket 消息不按额外请求计数。免费计划仍有 CPU 等资源限制，连接可能被平台关闭，不能承诺所有目标或长期会话始终可用。参考 [官方价格](https://developers.cloudflare.com/workers/platform/pricing/)、[限制](https://developers.cloudflare.com/workers/platform/limits/)。
 
-Workers TCP 出站不能连接 Cloudflare 自身 IP、私网或 SMTP 25 端口，部分网站因此无法通过该节点访问。Worker 会将平台特有限制报告为 `unsupported`，入口可按配置回退到其他平台并缓存该目标的平台限制。参考 [官方 TCP 接口](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)。
+Workers TCP 出站不能连接 Cloudflare 自身 IP、私网或 SMTP 25 端口，部分网站因此无法通过该节点访问。入口会在调用 Worker 前拒绝私网目标和 25 端口；Worker 将平台特有限制报告为 `unsupported`，入口按配额组缓存该目标的平台限制，并可改用另一个 Cloudflare 账号的 Worker。
 
-免费 Cloudflare 节点报告目标 DNS/TCP 错误时，可尝试另一故障范围的可用节点，每次建连最多两次尝试。允许付费回退时可选付费节点，关闭时仍可选其他免费上游。失败路径按连续失败次数退避 30、60、120、240、480、600 秒；其他路径成功不会清除它的失败计数。付费节点本身的目标错误不继续跨区域重试；平台明确不支持目标时缓存 10 分钟。
+Cloudflare 节点报告目标 DNS/TCP 错误时，可尝试另一个配额组的可用节点，每次建连最多两次尝试。失败路径按连续失败次数退避 30、60、120、240、480、600 秒；其他配额组成功不会清除它的失败计数。同一配额组的 Worker 共享该账号的目标限制。
 
 ## 准备凭据
 
@@ -46,13 +46,24 @@ python3 deploy/cloudflare.py --credentials /path/to/private/cloudflare.toml \
   --agent-config /etc/scf-tunnel-proxy/agent.json
 ```
 
-入口需运行带 `/api/settings` 的新版本。部署工具通过已认证、CSRF 保护的管理接口注册节点并保留已有设置；不会把 Cloudflare API Token 交给代理进程或写进网页。用户也可在配置页手工添加已部署节点、选择 Cloudflare、填写其私有节点令牌和配额组。
+入口需运行带 `/api/settings` 的新版本。部署工具通过已认证、CSRF 保护的管理接口注册节点并保留已有设置；不会把 Cloudflare API Token 交给代理进程或写进网页。用户也可在配置页手工添加已部署节点、填写其私有节点令牌和配额组。
 
-## 网络验证与其他平台
+## 多个 Cloudflare 账号
 
-部署 API 成功只说明代码上传成功，不能证明入口能访问 workers.dev。有些网络中，该域名会解析失败或 TLS 被重置；不要关闭证书校验来处理。可使用账号已有的自有域名，并在 Cloudflare 绑定至该 Worker，随后将入口节点 URL 改为对应的 `wss://子域名/tunnel`。绑定域名需要对应 Zone 的路由权限；它不同于账号的 `某名称.workers.dev` 子域名。验证前保持节点停用，腾讯云节点继续提供转发。
+每个 Cloudflare 账号有独立的 100,000 次/日免费请求额度。要让入口分别调度多个账号：
 
-其他平台尚未确定时不要自动购买资源。仓库另提供通用 `workers/Dockerfile`：支持 WebSocket 透传、长连接与公网 TCP 出站的容器平台可运行 Go 节点；环境变量 `CLOUD_PROXY_TOKEN` 必须设置，`PORT` 默认 9000。不同平台的请求超时、并发、出网、费用与协议支持需单独核验，不能把普通函数 URL 直接视为兼容代理节点。
+1. 对每个账号使用独立的凭据文件、`worker_name` 和 API Token 部署。
+2. 部署器写入 `quota_group = "cf-<account_id>"`；同一账号的多个 Worker 必须使用同一组名。
+3. 不同账号使用不同组名。入口按组分别持久化今日尝试次数，`quota_aware` 优先选择剩余额度更多的组，`round_robin` 在新连接间轮换。
+4. 本入口的计数只覆盖它自己发起的请求；其他入口、直接访问 Worker 或账号内其他 Worker 的请求不在本地计数内，因此本地数字不等于账号真实剩余额度。
+
+同一账号部署多个 Worker 不会增加账号额度，也不会自动增加独立出口。
+
+## 网络验证
+
+部署 API 成功只说明代码上传成功，不能证明入口能访问 workers.dev。有些网络中，该域名会解析失败或 TLS 被重置；不要关闭证书校验来处理。可使用账号已有的自有域名，并在 Cloudflare 绑定至该 Worker，随后将入口节点 URL 改为对应的 `wss://子域名/tunnel`。绑定域名需要对应 Zone 的路由权限；它不同于账号的 `某名称.workers.dev` 子域名。验证前保持节点停用。
+
+`node.go` 的 `-node` 模式和 `workers/Dockerfile` 只作为协议 2 的参考实现与离线测试夹具，不是受支持的上游平台。生产部署只使用 Cloudflare Worker。
 
 
 ## 保留自有域名

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -289,10 +290,12 @@ func TestGracefulShutdownSettlesActiveTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	reserved := p.meter.snapshot().Estimated
+	if p.active.Load() != 1 {
+		t.Fatal("test did not establish an active tunnel")
+	}
 	p.shutdown()
-	if p.active.Load() != 0 || p.meter.snapshot().Estimated >= reserved {
-		t.Fatal("active reservation was not settled during shutdown")
+	if p.active.Load() != 0 || len(p.live) != 0 {
+		t.Fatal("active tunnel was not closed during shutdown")
 	}
 	if c, e := p.dial(context.Background(), "tcp", listener.Addr().String()); e == nil {
 		c.Close()
@@ -310,6 +313,21 @@ func TestPrivateTargetRejectedBeforeCloudInvocation(t *testing.T) {
 	}
 	if p.meter.snapshot().Calls != before || p.rejectedPrivate.Load() != 1 {
 		t.Fatal("private target consumed a cloud invocation")
+	}
+}
+
+func TestPort25RejectedBeforeCloudInvocation(t *testing.T) {
+	_, p := setupTest(t)
+	p.allowPrivate = false
+	before := p.meter.snapshot().Calls
+	if conn, err := p.dial(context.Background(), "tcp", "example.com:25"); err == nil {
+		conn.Close()
+		t.Fatal("port 25 accepted")
+	} else if !strings.Contains(err.Error(), "port 25") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.meter.snapshot().Calls != before {
+		t.Fatal("port 25 consumed a cloud invocation")
 	}
 }
 

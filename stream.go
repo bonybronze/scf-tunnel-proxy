@@ -141,7 +141,7 @@ func (s *wsStream) Write(p []byte) (n int, err error) {
 		if n > chunkSize {
 			n = chunkSize
 		}
-		// Pace below SCF's default 10-frame/s and 128-KB/s ingress limits.
+		// Optional pacing for deployments that enforce frame or ingress rate limits.
 		if delay := time.Until(s.nextWrite); delay > 0 {
 			time.Sleep(delay)
 		}

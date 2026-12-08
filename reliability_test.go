@@ -27,9 +27,6 @@ func TestSettingsSaveRetainsUnchangedNodeCircuit(t *testing.T) {
 	p.mark(old, false)
 	old.LastError = "connection refused"
 	retry := old.RetryAfter
-	s.Nodes[0].Provider = "tencent"
-	rates := defaultRates()
-	s.Nodes[0].Rates = &rates
 	s.Budget = 7
 	s.Allow = []string{"*.example.com"}
 	if err := p.saveSettings(s); err != nil {
@@ -50,16 +47,16 @@ func TestSettingsSaveRetainsUnchangedNodeCircuit(t *testing.T) {
 	}
 }
 
-func TestGenericFreeNodesAndIndependentFailureScopes(t *testing.T) {
+func TestCloudflareAccountsHaveIndependentFailureScopes(t *testing.T) {
 	_, p := setupTest(t)
-	a := &nodeState{nodeConfig: nodeConfig{Provider: "custom", URL: "wss://vendor-a.example/tunnel", Region: "a", Rates: &costRates{}}}
-	b := &nodeState{nodeConfig: nodeConfig{Provider: "custom", URL: "wss://vendor-b.example/tunnel", Region: "b", Rates: &costRates{}}}
-	p.nodes = append(p.nodes, a, b)
+	a := &nodeState{nodeConfig: nodeConfig{Provider: cloudflareProvider, URL: "wss://account-a.example/tunnel", Region: "a", QuotaGroup: "account-a"}}
+	b := &nodeState{nodeConfig: nodeConfig{Provider: cloudflareProvider, URL: "wss://account-b.example/tunnel", Region: "b", QuotaGroup: "account-b"}}
+	p.nodes = []*nodeState{a, b}
 	cfg := p.config()
-	cfg.PaidDisabled = true
+	cfg.Strategy = "round_robin"
 	p.configValue.Store(&cfg)
 	if n := p.next(map[*nodeState]bool{}); n != a {
-		t.Fatal("custom zero-price provider was not preferred")
+		t.Fatal("first account not selected by round-robin")
 	}
 	release, err := p.targets.acquire(context.Background(), "example.org:443")
 	if err != nil {
@@ -68,10 +65,10 @@ func TestGenericFreeNodesAndIndependentFailureScopes(t *testing.T) {
 	defer release(nil)
 	p.targets.skipProvider("example.org:443", a.failureScope())
 	if n := p.nextFor(map[*nodeState]bool{}, "example.org:443"); n != b {
-		t.Fatal("one custom vendor excluded unrelated vendor")
+		t.Fatal("one Cloudflare account excluded the other account")
 	}
-	if p.daily.snapshot()["cloudflare"].Used != 0 {
-		t.Fatal("custom node consumed Cloudflare quota")
+	if p.daily.snapshot()["account-a"].Used != 0 {
+		t.Fatal("selection alone consumed Cloudflare quota")
 	}
 }
 
@@ -111,7 +108,7 @@ func TestCancellationInterruptsNodeAcknowledgement(t *testing.T) {
 		ws.ReadMessage()
 	}))
 	defer node.Close()
-	c := agentConfig{User: "user", Password: "password", Nodes: []nodeConfig{{Provider: "custom", Region: "silent", URL: "ws" + strings.TrimPrefix(node.URL, "http"), Token: "node-only-token", Rates: &costRates{}}}, Ledger: filepath.Join(t.TempDir(), "usage.json"), Budget: 8}
+	c := agentConfig{User: "user", Password: "password", Nodes: []nodeConfig{{Provider: cloudflareProvider, Region: "silent", URL: "ws" + strings.TrimPrefix(node.URL, "http"), Token: "node-only-token", QuotaGroup: "account-a"}}, Ledger: filepath.Join(t.TempDir(), "usage.json"), Budget: 8}
 	p, err := newProvider(c)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +140,7 @@ func TestCancellationInterruptsNodeAcknowledgement(t *testing.T) {
 func TestEffectiveConfigCheckIsReadOnlyAndUsesOverlay(t *testing.T) {
 	dir := t.TempDir()
 	ledger := filepath.Join(dir, "usage.json")
-	c := agentConfig{HTTP: "127.0.0.1:10800", SOCKS: "127.0.0.1:10801", Dashboard: "127.0.0.1:8081", User: "user", Password: "password", Ledger: ledger, Budget: 8, Nodes: []nodeConfig{{Region: "custom", Provider: "custom", URL: "wss://example.org/tunnel", Token: "per-node-token", Rates: &costRates{}}}, Strategy: "free_first"}
+	c := agentConfig{HTTP: "127.0.0.1:10800", SOCKS: "127.0.0.1:10801", Dashboard: "127.0.0.1:8081", User: "user", Password: "password", Ledger: ledger, Budget: 8, Nodes: []nodeConfig{{Region: "cf", Provider: cloudflareProvider, URL: "wss://example.org/tunnel", Token: "per-node-token", QuotaGroup: "account-a"}}, Strategy: "quota_aware"}
 	path := filepath.Join(dir, "agent.json")
 	raw, _ := json.Marshal(c)
 	os.WriteFile(path, raw, 0600)

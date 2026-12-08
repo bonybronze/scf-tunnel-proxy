@@ -8,7 +8,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def create_config(output, provider, endpoint, token, user, password, budget, rates):
+def create_config(output, provider, endpoint, token, user, password, budget, quota_group="cloudflare"):
+    if provider != "cloudflare":
+        raise ValueError("本项目仅支持 Cloudflare Workers；请先用 deploy/cloudflare.py 部署节点")
     parsed = urlsplit(endpoint)
     if (parsed.scheme != "wss" or not parsed.hostname or parsed.username is not None
             or parsed.query or parsed.fragment):
@@ -21,16 +23,16 @@ def create_config(output, provider, endpoint, token, user, password, budget, rat
         raise ValueError("代理密码需要 8–255 字节")
     if not 0 < budget <= 100000:
         raise ValueError("月预算需大于 0 且不超过 100000 元")
-    node = {"provider": provider, "region": "my-" + provider, "url": endpoint, "token": token}
-    if provider in {"custom", "edgeone", "esa", "volcengine"}:
-        if rates is None or any(not 0 <= v < float("inf") for v in rates.values()):
-            raise ValueError("该类型节点必须提供三项非负的实际单价；免费节点明确填写 0")
-        node["rates"] = rates
+    group = quota_group.strip() or "cloudflare"
+    if len(group) > 128 or any(c in group for c in "\r\n\x00"):
+        raise ValueError("配额组名最长 128 字节，且不能含控制字符")
+    node = {"provider": "cloudflare", "region": "cf-" + group, "url": endpoint,
+            "token": token, "quota_group": group}
     config = {"http_addr": "0.0.0.0:10800", "socks_addr": "0.0.0.0:10801",
               "dashboard_addr": "127.0.0.1:8081", "user": user, "password": password,
               "nodes": [node], "ledger_path": "/var/lib/scf-tunnel-proxy/usage.json",
               "monthly_limit_yuan": budget, "max_connections": 32,
-              "routing_strategy": "free_first", "paid_fallback_disabled": False,
+              "routing_strategy": "quota_aware",
               "cloudflare_daily_limit": 90000, "node_network": "auto",
               "logging": {"enabled": True, "max_file_mb": 5, "backups": 2}}
     # Refuse existing files, including symlinks. Never print secrets or overwrite a deployment.
@@ -46,25 +48,17 @@ def main():
     args = parser.parse_args()
     if args.output.exists():
         parser.error("输出文件已存在，不会覆盖；请选择一个新文件")
-    print("cloudproxy 配置向导：请先部署兼容协议 2 的节点。此向导不创建云资源。")
-    provider = input("上游类型 cloudflare / tencent / edgeone / esa / volcengine / custom [custom]: ").strip() or "custom"
-    if provider not in {"cloudflare", "tencent", "edgeone", "esa", "volcengine", "custom"}:
-        parser.error("不支持的上游类型")
-    endpoint = input("已部署节点的 WSS 地址: ").strip()
+    print("cloudproxy 配置向导：请先用 deploy/cloudflare.py 部署 Cloudflare Worker 节点。此向导不创建云资源。")
+    endpoint = input("已部署 Worker 的 WSS 地址: ").strip()
     token = getpass.getpass("节点令牌（不回显）: ")
     user = input("代理账号 [cloudproxy]: ").strip() or "cloudproxy"
     password = getpass.getpass("代理密码（至少 8 字节，不回显）: ")
     if password != getpass.getpass("再输入一次密码: "):
         parser.error("两次密码不一致")
+    group = input("Cloudflare 账号配额组 [cloudflare]: ").strip() or "cloudflare"
     try:
         budget = float(input("每月本地费用保护上限，单位元 [8]: ").strip() or "8")
-        rates = None
-        if provider in {"custom", "edgeone", "esa", "volcengine"}:
-            print("以下是本地估算模型，不是平台报价；免费节点三项均填 0。")
-            rates = {key: float(input(label)) for key, label in [
-                ("compute_yuan_per_second", "计算费（元/连接秒）: "),
-                ("traffic_yuan_per_gb", "流量费（元/GB）: "), ("request_yuan", "调用费（元/次）: ")]}
-        create_config(args.output, provider, endpoint, token, user, password, budget, rates)
+        create_config(args.output, "cloudflare", endpoint, token, user, password, budget, group)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(f"已生成私有配置：{args.output}（权限 600）。可继续执行安装，或用 -check 检查。")

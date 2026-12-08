@@ -47,7 +47,10 @@ func loadAgentConfig(path string) (agentConfig, error) {
 		return c, err
 	}
 	if c.Strategy == "" {
-		c.Strategy = "free_first"
+		c.Strategy = "quota_aware"
+	}
+	if c.Strategy == "free_first" {
+		c.Strategy = "quota_aware"
 	}
 	if c.MaxConnections == 0 {
 		c.MaxConnections = 32

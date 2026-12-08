@@ -25,8 +25,6 @@ __pycache__/
 .venv/
 .DS_Store
 
-# Tencent Cloud EdgeOne local state (CLI-managed)
-.env
-**/.edgeone/
-**/.tef_dist/
+# Node tooling and local deployment state
+**/.wrangler/
 node_modules/

@@ -436,6 +436,9 @@ func classifyConnection(e *connectionEvent) {
 	case containsAny(s, "private/local", "reserved target", "scoped/local IPv6"):
 		e.ErrorCategory = "local_policy"
 		e.Diagnosis = "非公网目标已在本地拒绝；198.18.x.x 通常为客户端 Fake-IP，需提交原始域名"
+	case containsAny(s, "target port 25 is not supported"):
+		e.ErrorCategory = "local_policy"
+		e.Diagnosis = "Cloudflare Workers TCP 出站不支持 25 端口，需改用其他 SMTP 出口"
 	case containsAny(s, "configured allow/deny", "invalid target", "requires host:port", "invalid proxy request", "SOCKS command unsupported"):
 		e.ErrorCategory = "local_policy"
 		e.Diagnosis = "目标范围、端口或请求格式被本地规则拒绝"

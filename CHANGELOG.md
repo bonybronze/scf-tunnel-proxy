@@ -2,6 +2,14 @@
 
 ## 未发布
 
+- **破坏性调整：项目改为 Cloudflare-only。** 移除腾讯云 SCF、腾讯云 EdgeOne、阿里云 ESA、火山 veFaaS 与通用 `custom` 上游的代码、部署器和页面选项；旧配置中的这些节点会被拒绝，需要替换为 Cloudflare Worker。
+- 用 `quota_group` 表示 Cloudflare 账号并分别持久化每日额度；新增 `quota_aware`（按账号剩余额度粘性优先）与 `round_robin`（每个新连接轮换），旧 `free_first` 自动迁移为 `quota_aware`。
+- 删除 EdgeOne 协议 5 流、SCF 云函数部署器、账单同步和页面 SCF 账单显示；Worker 部署仍由 `deploy/cloudflare.py` 完成。
+- 入口在调用 Worker 前拒绝 Cloudflare 不支持的 25 端口；私网目标仍在本地拒绝。
+- 新增独立的后台 API 管理 Key：页面可查看、复制、生成/重设，重设后旧 Key 立即失效；与登录密码、节点令牌相互独立。
+- 管理页面新增管理 Key 测试，Cloudflare 节点编辑器改为地址、令牌和配额组，不再显示付费单价与平台选择。
+- `node.go` 保留为协议 2 的参考实现与测试夹具，不再是受支持的生产上游。
+
 - 新增 `ops/totp.py`：按 RFC 6238 生成/校验动态口令，用于验证泄漏的 MFA 共享密钥带来的实际影响；密钥支持 base32、十六进制与 otpauth URI，可从文件或环境变量读取，回归测试使用官方测试向量。
 
 - 修复部分浏览器在 HTTP/IP 登录表单中发送 `Origin: null` 导致 403 的问题；登录使用有界、限时、一次性 CSRF 令牌，仍拒绝其他跨站来源。

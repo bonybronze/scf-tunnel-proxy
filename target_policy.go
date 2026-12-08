@@ -53,7 +53,7 @@ func normalizeTarget(address string) (string, error) {
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if ip.Zone() != "" {
-			return "", fmt.Errorf("scoped/local IPv6 target cannot be reached through SCF")
+			return "", fmt.Errorf("scoped/local IPv6 target cannot be reached through the proxy")
 		}
 		host = ip.Unmap().String()
 	} else {

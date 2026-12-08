@@ -25,8 +25,10 @@ type targetDialError struct{ detail string }
 func (e *targetDialError) Error() string { return "target connection failed: " + e.detail }
 
 type nodeConfig struct {
-	// Deployment metadata emitted by earlier releases; runtime limits and billing
-	// remain controlled by the tunnel protocol and explicit rates.
+	// Memory and Timeout are historical deployment metadata. Provider, Rates,
+	// AccessCookie and AccessCookieFile remain parseable so an upgrade can
+	// reject or migrate an old configuration explicitly; they do not select a
+	// non-Cloudflare data path.
 	Memory           int        `json:"memory,omitempty"`
 	Timeout          int        `json:"timeout,omitempty"`
 	Provider         string     `json:"provider,omitempty"`
@@ -40,26 +42,29 @@ type nodeConfig struct {
 	URL              string     `json:"url"`
 }
 type agentConfig struct {
-	Logging        *logConfig   `json:"logging,omitempty"`
-	NodeNetwork    string       `json:"node_network,omitempty"`
-	SettingsPath   string       `json:"settings_path,omitempty"`
-	TargetAllow    []string     `json:"target_allow,omitempty"`
-	TargetDeny     []string     `json:"target_deny,omitempty"`
-	TargetPorts    []int        `json:"target_ports,omitempty"`
-	Strategy       string       `json:"routing_strategy,omitempty"`
-	PaidDisabled   bool         `json:"paid_fallback_disabled,omitempty"`
-	CFDaily        *int         `json:"cloudflare_daily_limit,omitempty"`
-	HTTP           string       `json:"http_addr"`
-	SOCKS          string       `json:"socks_addr"`
-	BillingCache   string       `json:"billing_cache_path,omitempty"`
-	Dashboard      string       `json:"dashboard_addr"`
-	User           string       `json:"user"`
-	Password       string       `json:"password"`
-	Token          string       `json:"token"`
-	Nodes          []nodeConfig `json:"nodes"`
-	Ledger         string       `json:"ledger_path"`
-	Budget         float64      `json:"monthly_limit_yuan"`
-	MaxConnections int          `json:"max_connections"`
+	Logging      *logConfig `json:"logging,omitempty"`
+	NodeNetwork  string     `json:"node_network,omitempty"`
+	SettingsPath string     `json:"settings_path,omitempty"`
+	TargetAllow  []string   `json:"target_allow,omitempty"`
+	TargetDeny   []string   `json:"target_deny,omitempty"`
+	TargetPorts  []int      `json:"target_ports,omitempty"`
+	Strategy     string     `json:"routing_strategy,omitempty"`
+	// PaidDisabled is retained only for configuration compatibility. Cloudflare
+	// is the sole upstream and every node is zero-rated.
+	PaidDisabled    bool         `json:"paid_fallback_disabled,omitempty"`
+	CFDaily         *int         `json:"cloudflare_daily_limit,omitempty"`
+	HTTP            string       `json:"http_addr"`
+	SOCKS           string       `json:"socks_addr"`
+	BillingCache    string       `json:"billing_cache_path,omitempty"`
+	Dashboard       string       `json:"dashboard_addr"`
+	User            string       `json:"user"`
+	Password        string       `json:"password"`
+	Token           string       `json:"token"`
+	ManagementToken string       `json:"management_token,omitempty"`
+	Nodes           []nodeConfig `json:"nodes"`
+	Ledger          string       `json:"ledger_path"`
+	Budget          float64      `json:"monthly_limit_yuan"`
+	MaxConnections  int          `json:"max_connections"`
 }
 type nodeState struct {
 	nodeConfig
@@ -78,7 +83,6 @@ type provider struct {
 	settingsMu           sync.Mutex
 	csrf                 string
 	daily                *dailyQuota
-	billingCache         string
 	rejectionLog         *log.Logger
 	connections          *connectionLog
 	targets              *targetPolicy
@@ -130,16 +134,12 @@ func newProvider(c agentConfig) (*provider, error) {
 		cancel()
 		return nil, quotaErr
 	}
-	if c.Strategy == "" {
-		c.Strategy = "free_first"
+	if c.Strategy == "" || c.Strategy == "free_first" {
+		c.Strategy = "quota_aware"
 	}
-	p := &provider{started: time.Now(), daily: quota, csrf: newCSRF(), billingCache: c.BillingCache, rejectionLog: log.New(&limitedSOCKSLog{}, "proxy_reject ", log.LstdFlags), connections: newConnectionLog(c), token: c.Token, meter: m, slots: make(chan struct{}, limit), live: make(map[*wsStream]struct{}), targets: newTargetPolicy(), stopCtx: stopCtx, cancel: cancel}
+	p := &provider{started: time.Now(), daily: quota, csrf: newCSRF(), rejectionLog: log.New(&limitedSOCKSLog{}, "proxy_reject ", log.LstdFlags), connections: newConnectionLog(c), token: c.Token, meter: m, slots: make(chan struct{}, limit), live: make(map[*wsStream]struct{}), targets: newTargetPolicy(), stopCtx: stopCtx, cancel: cancel}
 	p.configValue.Store(&c)
 	for _, n := range c.Nodes {
-		if !n.rates().valid() || (n.needsExplicitRates() && n.Rates == nil) {
-			cancel()
-			return nil, fmt.Errorf("invalid or missing provider cost model")
-		}
 		if !n.knownProvider() {
 			cancel()
 			return nil, fmt.Errorf("unknown node provider")
@@ -149,56 +149,74 @@ func newProvider(c agentConfig) (*provider, error) {
 	return p, nil
 }
 func (p *provider) next(exclude map[*nodeState]bool) *nodeState { return p.nextFor(exclude, "") }
+
+// nextFor selects a Cloudflare Worker while respecting account-level quota.
+// quota_aware prefers the account with the most remaining local headroom and
+// uses round-robin order to break ties; round_robin ignores remaining headroom.
 func (p *provider) nextFor(exclude map[*nodeState]bool, address string) *nodeState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	cfg := p.config()
-	phases := 1
-	if cfg.Strategy == "free_first" {
-		phases = 2
+	now := time.Now()
+	eligible := func(n *nodeState) bool {
+		return !n.Disabled &&
+			!exclude[n] &&
+			!now.Before(n.RetryAfter) &&
+			!p.targets.providerBlocked(address, n.failureScope()) &&
+			p.daily.available(n.quotaGroup(), cfg.dailyLimit())
 	}
-	for phase := 0; phase < phases; phase++ {
+	if cfg.Strategy == "round_robin" {
 		for i := 0; i < len(p.nodes); i++ {
 			index := (p.index + i) % len(p.nodes)
-			n := p.nodes[index]
-			free := n.isFree()
-			if p.targets.providerBlocked(address, n.failureScope()) || n.Disabled || exclude[n] || time.Now().Before(n.RetryAfter) || (!free && cfg.PaidDisabled) {
-				continue
-			}
-			if n.provider() == "cloudflare" && !p.daily.available(n.quotaGroup(), cfg.dailyLimit()) {
-				continue
-			}
-			if phases == 2 && ((phase == 0 && !free) || (phase == 1 && free)) {
+			if !eligible(p.nodes[index]) {
 				continue
 			}
 			p.index = (index + 1) % len(p.nodes)
-			return n
+			return p.nodes[index]
+		}
+		return nil
+	}
+	best, bestRemaining := -1, -1
+	for i := 0; i < len(p.nodes); i++ {
+		index := (p.index + i) % len(p.nodes)
+		n := p.nodes[index]
+		if !eligible(n) {
+			continue
+		}
+		remaining := p.daily.remaining(n.quotaGroup(), cfg.dailyLimit())
+		if remaining > bestRemaining {
+			best, bestRemaining = index, remaining
+			if remaining == cfg.dailyLimit() {
+				break
+			}
 		}
 	}
-	return nil
+	if best < 0 {
+		return nil
+	}
+	p.index = (best + 1) % len(p.nodes)
+	return p.nodes[best]
 }
 
 // Report the same exclusions used by nextFor without exposing endpoint URLs.
 func (p *provider) noEligibleReason(address string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	counts := make([]int, 5)
+	counts := make([]int, 4)
 	cfg := p.config()
 	for _, n := range p.nodes {
 		switch {
 		case n.Disabled:
 			counts[0]++
-		case !n.isFree() && cfg.PaidDisabled:
-			counts[1]++
 		case p.targets.providerBlocked(address, n.failureScope()):
-			counts[2]++
+			counts[1]++
 		case time.Now().Before(n.RetryAfter):
+			counts[2]++
+		case !p.daily.available(n.quotaGroup(), cfg.dailyLimit()):
 			counts[3]++
-		case n.provider() == "cloudflare" && !p.daily.available(n.quotaGroup(), cfg.dailyLimit()):
-			counts[4]++
 		}
 	}
-	labels := []string{"已停用节点", "付费回退被关闭的节点", "对此目标退避的平台节点", "故障冷却节点", "今日额度已用尽的节点"}
+	labels := []string{"已停用节点", "对此目标退避的 Cloudflare 账号", "故障冷却节点", "今日额度已用尽的 Cloudflare 账号"}
 	var reasons []string
 	for i, count := range counts {
 		if count > 0 {
@@ -250,13 +268,17 @@ func (p *provider) dialTunnel(ctx context.Context, network, address string) (con
 	if !targetAllowed(p.config(), address) {
 		return nil, fmt.Errorf("target rejected by configured allow/deny/port scope")
 	}
-	host, _, splitErr := net.SplitHostPort(address)
+	host, port, splitErr := net.SplitHostPort(address)
 	if splitErr != nil {
 		return nil, splitErr
 	}
+	if !p.allowPrivate && port == "25" {
+		p.rejectedPrivate.Add(1)
+		return nil, fmt.Errorf("target port 25 is not supported by Cloudflare Workers")
+	}
 	if ip := net.ParseIP(host); !p.allowPrivate && ip != nil && !publicTargetIP(ip) {
 		p.rejectedPrivate.Add(1)
-		return nil, fmt.Errorf("private/local or reserved target %s cannot be reached through SCF; fake-IP targets require proxy-side DNS, LAN targets require Direct in Proxifier", address)
+		return nil, fmt.Errorf("private/local or reserved target %s cannot be reached through Cloudflare; fake-IP targets require proxy-side DNS, LAN targets require Direct in Proxifier", address)
 	}
 
 	p.lifeMu.Lock()
@@ -334,43 +356,39 @@ func (p *provider) dialTunnel(ctx context.Context, network, address string) (con
 		}
 		var response *http.Response
 		var stream *wsStream
-		if n.provider() == "edgeone" {
-			stream, e = openHTTPStream(ctx, p.config(), n.nodeConfig, address, nodeToken)
-		} else {
-			headers := http.Header{"X-Tunnel-Token": []string{nodeToken}, "X-Tunnel-Target": []string{address}, "X-Tunnel-Protocol": []string{"2"}}
-			dialer := websocket.Dialer{HandshakeTimeout: 25 * time.Second, ReadBufferSize: chunkSize, WriteBufferSize: chunkSize, Proxy: nil, NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				switch p.config().NodeNetwork {
-				case "ipv4":
-					network = "tcp4"
-				case "ipv6":
-					network = "tcp6"
-				}
-				return (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, address)
-			}}
-			var ws *websocket.Conn
-			ws, response, e = dialer.DialContext(ctx, n.URL, headers)
-			if e == nil {
-				ws.SetReadLimit(2048)
-				ws.SetReadDeadline(time.Now().Add(15 * time.Second))
-				var ack dialAck
-				stopAck := context.AfterFunc(ctx, func() { ws.Close() })
-				e = ws.ReadJSON(&ack)
-				stopAck()
-				ws.SetReadDeadline(time.Time{})
-				if e == nil && !ack.OK {
-					if ack.Error == "unsupported" {
-						e = &providerTargetError{detail: ack.Detail}
-					} else if ack.Error == "target" {
-						e = &targetDialError{detail: ack.Detail}
-					} else {
-						e = fmt.Errorf("invalid tunnel connection acknowledgement")
-					}
-				}
-				if e != nil {
-					ws.Close()
+		headers := http.Header{"X-Tunnel-Token": []string{nodeToken}, "X-Tunnel-Target": []string{address}, "X-Tunnel-Protocol": []string{"2"}}
+		dialer := websocket.Dialer{HandshakeTimeout: 25 * time.Second, ReadBufferSize: chunkSize, WriteBufferSize: chunkSize, Proxy: nil, NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			switch p.config().NodeNetwork {
+			case "ipv4":
+				network = "tcp4"
+			case "ipv6":
+				network = "tcp6"
+			}
+			return (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, address)
+		}}
+		var ws *websocket.Conn
+		ws, response, e = dialer.DialContext(ctx, n.URL, headers)
+		if e == nil {
+			ws.SetReadLimit(2048)
+			ws.SetReadDeadline(time.Now().Add(15 * time.Second))
+			var ack dialAck
+			stopAck := context.AfterFunc(ctx, func() { ws.Close() })
+			e = ws.ReadJSON(&ack)
+			stopAck()
+			ws.SetReadDeadline(time.Time{})
+			if e == nil && !ack.OK {
+				if ack.Error == "unsupported" {
+					e = &providerTargetError{detail: ack.Detail}
+				} else if ack.Error == "target" {
+					e = &targetDialError{detail: ack.Detail}
 				} else {
-					stream = newStream(ws)
+					e = fmt.Errorf("invalid tunnel connection acknowledgement")
 				}
+			}
+			if e != nil {
+				ws.Close()
+			} else {
+				stream = newStream(ws)
 			}
 		}
 		if e != nil {
@@ -456,9 +474,7 @@ func (p *provider) dialTunnel(ctx context.Context, network, address string) (con
 			return nil, fmt.Errorf("proxy is stopping")
 		}
 		stream.region = n.Region
-		if n.provider() == "cloudflare" {
-			stream.writeInterval = 0
-		}
+		stream.writeInterval = 0
 		var activated atomic.Bool
 		activate := func() {
 			if stream.closing.Load() || !activated.CompareAndSwap(false, true) {
@@ -494,11 +510,7 @@ func (p *provider) dialTunnel(ctx context.Context, network, address string) (con
 				log.Printf("budget ledger: %v", err)
 			}
 		}
-		if n.provider() == "edgeone" {
-			stream.raw.(*httpStream).setReadyCallback(activate)
-		} else {
-			activate()
-		}
+		activate()
 		p.live[stream] = struct{}{}
 		p.lifeMu.Unlock()
 		release = false
@@ -574,11 +586,9 @@ func (p *provider) stats() map[string]any {
 		switch {
 		case n.Disabled:
 			status = "Disabled"
-		case !n.isFree() && cfg.PaidDisabled:
-			status = "PaidBlocked"
 		case time.Now().Before(n.RetryAfter):
 			status = "Cooling"
-		case n.provider() == "cloudflare" && !p.daily.available(n.quotaGroup(), cfg.dailyLimit()):
+		case !p.daily.available(n.quotaGroup(), cfg.dailyLimit()):
 			status = "Quota"
 		case !p.meter.canBegin(n.rates()):
 			status = "Budget"
@@ -603,7 +613,7 @@ func (p *provider) stats() map[string]any {
 		if time.Now().Before(n.RetryAfter) {
 			retryAt = n.RetryAfter
 		}
-		nodes = append(nodes, map[string]any{"region": n.Region, "provider": n.provider(), "free": n.isFree(), "disabled": n.Disabled, "status": status, "failure_count": n.Failures, "connections": n.Opens, "target_failures": n.TargetFailures, "last_error": n.LastError, "last_success_at": successAt, "last_failure_at": failureAt, "retry_at": retryAt})
+		nodes = append(nodes, map[string]any{"region": n.Region, "provider": n.provider(), "quota_group": n.quotaGroup(), "free": n.isFree(), "disabled": n.Disabled, "status": status, "failure_count": n.Failures, "connections": n.Opens, "target_failures": n.TargetFailures, "last_error": n.LastError, "last_success_at": successAt, "last_failure_at": failureAt, "retry_at": retryAt})
 	}
 	readiness := "ready"
 	if eligible == 0 {
@@ -612,7 +622,7 @@ func (p *provider) stats() map[string]any {
 		readiness = "degraded"
 	}
 
-	return map[string]any{"version": buildVersion(), "started_at": p.started, "uptime_seconds": int64(time.Since(p.started).Seconds()), "readiness": readiness, "eligible_nodes": eligible, "enabled_nodes": enabled, "free_nodes": freeCount, "paid_nodes": paidCount, "mode": "tcp-tunnel-no-mitm", "nodes": nodes, "active": p.active.Load(), "opening_or_active": len(p.slots), "max_connections": cap(p.slots), "success": p.success.Load(), "failed": p.failed.Load(), "rejected_limit": p.rejectedLimit.Load(), "rejected_private": p.rejectedPrivate.Load(), "cached_target_failures": p.cachedTargetFailures.Load(), "cooling_targets": p.targets.cooling(), "target_retry_policy": "single-probe; target failure backoff 30s to 10m; node failure retries up to 2 regions", "rejected_budget": p.rejectedBudget.Load(), "rejected_no_nodes": p.noNodes.Load(), "logging": p.loggingStatus(), "node_network": p.config().NodeNetwork, "cost_estimate": p.meter.snapshot(), "cost_breakdown": p.meter.breakdown(), "cloud_bill": readCloudBill(p.billingCache), "monthly_limit_yuan": p.config().Budget, "cloudflare_daily_limit": p.config().dailyLimit(), "provider_daily_usage": p.daily.snapshot(), "routing_strategy": p.config().Strategy, "paid_fallback_disabled": p.config().PaidDisabled, "max_connection_seconds": maxTunnelSeconds, "max_connection_bytes": maxTunnelBytes}
+	return map[string]any{"version": buildVersion(), "started_at": p.started, "uptime_seconds": int64(time.Since(p.started).Seconds()), "readiness": readiness, "eligible_nodes": eligible, "enabled_nodes": enabled, "free_nodes": freeCount, "paid_nodes": paidCount, "mode": "tcp-tunnel-no-mitm", "nodes": nodes, "active": p.active.Load(), "opening_or_active": len(p.slots), "max_connections": cap(p.slots), "success": p.success.Load(), "failed": p.failed.Load(), "rejected_limit": p.rejectedLimit.Load(), "rejected_private": p.rejectedPrivate.Load(), "cached_target_failures": p.cachedTargetFailures.Load(), "cooling_targets": p.targets.cooling(), "target_retry_policy": "single-probe; target failure backoff 30s to 10m; node failure retries up to 2 regions", "rejected_budget": p.rejectedBudget.Load(), "rejected_no_nodes": p.noNodes.Load(), "logging": p.loggingStatus(), "node_network": p.config().NodeNetwork, "cost_estimate": p.meter.snapshot(), "cost_breakdown": p.meter.breakdown(), "monthly_limit_yuan": p.config().Budget, "cloudflare_daily_limit": p.config().dailyLimit(), "provider_daily_usage": p.daily.snapshot(), "routing_strategy": p.config().Strategy, "max_connection_seconds": maxTunnelSeconds, "max_connection_bytes": maxTunnelBytes}
 }
 func authOK(r *http.Request, c agentConfig) bool {
 	parts := strings.SplitN(r.Header.Get("Proxy-Authorization"), " ", 2)

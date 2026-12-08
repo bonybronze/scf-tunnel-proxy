@@ -214,7 +214,7 @@ func TestProviderPathBackoffSurvivesPaidSuccess(t *testing.T) {
 	release(nil)
 	for _, delay := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 10 * time.Minute} {
 		policy.providerFailed("example.com:443", "cloudflare")
-		policy.providerSucceeded("example.com:443", "tencent")
+		policy.providerSucceeded("example.com:443", "cloudflare:account-b")
 		if !policy.providerBlocked("example.com:443", "cloudflare") || policy.states["example.com:443"].providerRetry["cloudflare"].Sub(now) != delay {
 			t.Fatal("paid success reset free-path history")
 		}

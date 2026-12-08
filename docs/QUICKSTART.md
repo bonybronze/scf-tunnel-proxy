@@ -1,16 +1,16 @@
 # 部署 cloudproxy
 
-本指南面向已有兼容上游的 Linux systemd 服务器。HTTP/SOCKS5 端口只应对可信客户端开放；控制台默认仅本机可访问。云端管理密钥留在部署工具中，入口只需要节点地址和节点令牌。
+本指南面向已有 Cloudflare Worker 上游的 Linux systemd 服务器。HTTP/SOCKS5 端口只应对可信客户端开放；控制台默认仅本机可访问。Cloudflare 管理密钥留在部署工具中，入口只需要 Worker 地址和节点令牌。
 
-## 1. 准备一个上游
+## 1. 部署一个 Cloudflare Worker
 
-任选一种：
+按 [Cloudflare 部署](CLOUDFLARE.md) 创建 API Token、填写私有凭据并运行：
 
-- [Cloudflare 部署](CLOUDFLARE.md)。
-- [腾讯云部署](../README.md#腾讯云部署详解)。
-- [其他厂商或自建服务](PROVIDERS.md)。
+```bash
+python3 deploy/cloudflare.py --credentials "$HOME/.config/cloudproxy/cloudflare.toml" --no-register
+```
 
-得到 `wss://…/tunnel` 和该节点实际使用的令牌。只得到普通 HTTP 函数 URL 时，请先确认协议兼容。
+得到 `wss://…/tunnel` 和该节点实际使用的令牌，以及记录的 `quota_group`。多账号时对每个账号重复部署，使用不同的配额组。
 
 ## 2. 构建入口
 
@@ -31,7 +31,9 @@ bash ops/build.sh          # x86_64 / amd64
 python3 ops/configure.py --output config/agent.json
 ```
 
-向导询问上游类型、WSS 地址、节点令牌、代理账号密码与月度保护金额。密码和令牌不回显，文件权限为 600；已有文件不会覆盖。通用平台必须填写真实单价，免费平台明确填 0。此步骤不会联系云平台或创建资源。
+向导询问 Worker WSS 地址、节点令牌、代理账号密码、Cloudflare 账号配额组与月度本地保护金额。密码和令牌不回显，文件权限为 600；已有文件不会覆盖。此步骤不会联系 Cloudflare 或创建资源。
+
+同一 Cloudflare 账号的所有 Worker 使用同一 `quota_group`；不同账号使用不同组名。部署器生成的 `cloudflare-node.json` 已包含正确组名。
 
 ## 4. 检查并安装
 
@@ -42,28 +44,34 @@ sudo bash ops/install.sh dist/scf-tunnel-linux-amd64 config/agent.json
 
 ARM64 替换二进制文件名。检查会同时读取已有页面配置覆盖值，验证实际生效的配置，不监听端口、不修改账本、不调用云端。
 
-安装器使用独立服务用户、开机自启、进程异常重启、本地健康检查和有界日志。更新失败时恢复之前的程序/配置/服务文件，保留当前费用及配额账本；备份路径会显示。已有定制部署请按 [迁移说明](EXISTING_DEPLOYMENT.md) 操作，不直接套用通用目录。
-
-## 5. 打开控制台与连接代理
-
-在自己的电脑上建立 SSH 转发：
-
-```bash
-ssh -L 18081:127.0.0.1:8081 your-user@your-server
-```
-
-打开 `http://127.0.0.1:18081`，输入刚设置的代理账号密码。在配置页添加更多节点，设置目标范围、费用保护和日志保留。
-
-客户端代理地址为服务器 IP，HTTP/CONNECT 端口 `10800`、SOCKS5 端口 `10801`。启用账号密码认证。SOCKS 客户端应由代理解析目标域名，避免本地 Fake-IP 被传给服务器。
-
-控制台显示入口运行时间、节点状态与连接记录。首次部署显示“尚未验证”，只有实际建连才会出现成功记录。请用客户端访问你有权访问的 HTTPS 站点，确认目标证书正常且控制台显示连接成功。
-
-## 6. 长期运行
+安装后确认服务状态：
 
 ```bash
 sudo systemctl status scf-tunnel-proxy --no-pager
-sudo python3 /opt/scf-tunnel-proxy/local_health.py
-sudo journalctl -u scf-tunnel-proxy -n 50 --no-pager
 ```
 
-本地检查不会调用云函数，因此通过仅表示入口正常；节点额度耗尽或外网故障不会触发无效的反复重启。配置页保存普通设置会保留未改动节点的统计和故障冷却。持续运行仍需要主机、电源、网络、云服务与配额可用；单机故障会影响入口，升级与崩溃后客户端需要重连。详见 [运维与恢复](OPERATIONS.md)。
+## 5. 登录与验收
+
+通过 SSH 隧道打开面板：
+
+```bash
+ssh -N -L 18081:127.0.0.1:8081 your-user@your-server
+```
+
+浏览器访问 `http://127.0.0.1:18081`，使用向导设置的代理账号密码登录。在 **设置 → 账户与调度** 可以查看或重设独立的后台 API 管理 Key。
+
+随后按 [README 的使用方法](../README.md#使用方法) 验证 HTTP、HTTPS CONNECT 和 SOCKS5，并测试一个不可达目标。只有实际观察到来源、目标、TCP 建连成功和双向流量，才算代理可用。
+
+## 多账号与额度
+
+- 每个 Cloudflare 账号每天有独立的免费请求额度。
+- 本地默认每个配额组 `90,000` 次/UTC 日，失败尝试也计数。
+- `quota_aware` 优先使用剩余额度更多的账号；`round_robin` 在新连接间轮换。
+- 本入口的计数不包含直接访问 Worker 或其他入口的请求，不能当作账号真实剩余额度。
+
+## 限制
+
+- Cloudflare TCP 出站不能连接 Cloudflare IP、私网和 25 端口；入口会提前拒绝私网与 25 端口。
+- 同一 TCP 连接不会中途换出口；轮换只发生在新连接。
+- 不支持 UDP、QUIC、SYN 扫描或 ICMP；内网目标需要在客户端走 Direct/VPN。
+- 免费 Cloudflare 出口是 Cloudflare ASN，不提供住宅/ISP 高信誉 IP。

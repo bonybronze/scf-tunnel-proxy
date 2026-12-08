@@ -44,16 +44,31 @@ test('settings script initializes and navigation opens the editable page',()=>{
  get('showMonitor').onclick();assert.equal(get('monitorView').hidden,false);assert.equal(get('settingsView').hidden,true);
 });
 
-test('configuration loads, keeps edits across views and sends explicit custom rates',async()=>{
+test('configuration loads, keeps edits across views and sends Cloudflare nodes only',async()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
- ctx.fixture={csrf_token:'test-csrf',settings:{user:'test-user',monthly_limit_yuan:8,routing_strategy:'free_first',cloudflare_daily_limit:90000,nodes:[{provider:'custom',region:'vendor',url:'wss://example.org/tunnel',rates:{compute_yuan_per_second:0,traffic_yuan_per_gb:0,request_yuan:0}}]}};
+ ctx.fixture={csrf_token:'test-csrf',settings:{user:'test-user',monthly_limit_yuan:8,routing_strategy:'quota_aware',cloudflare_daily_limit:90000,nodes:[{provider:'cloudflare',region:'cf-a',url:'wss://example.org/tunnel',quota_group:'cf-account-a'}]}};
  vm.runInContext('json=async()=>fixture',ctx);vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
  get('showSettings').onclick();await new Promise(resolve=>setImmediate(resolve));
  assert.equal(get('saveSettings').disabled,false);assert.equal(get('nodeEditors').children.length,1);assert.equal(get('configUser').value,'test-user');
  get('configBudget').value='6';get('showMonitor').onclick();get('showSettings').onclick();assert.equal(get('configBudget').value,'6');
  let payload;ctx.fetch=async(url,options)=>{payload=JSON.parse(options.body);return {ok:true,json:async()=>({saved:true})}};
  await get('settingsForm').onsubmit({preventDefault(){}});
- assert.equal(payload.monthly_limit_yuan,6);assert.equal(payload.nodes[0].rates.compute_yuan_per_second,0);assert.equal(get('settingsFields').disabled,false);assert.match(get('saveStatus').textContent,/已保存/);
+ assert.equal(payload.monthly_limit_yuan,6);assert.equal(payload.routing_strategy,'quota_aware');assert.equal(payload.nodes[0].provider,'cloudflare');assert.equal(payload.nodes[0].quota_group,'cf-account-a');assert.equal(payload.nodes[0].rates,undefined);assert.equal(get('settingsFields').disabled,false);assert.match(get('saveStatus').textContent,/已保存/);
+});
+
+test('management key is loaded on demand, copied and reset without touching the login password',async()=>{
+ const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return true}};ctx.navigator={clipboard:{writeText:async text=>{ctx.copied=text}}};
+ ctx.fixture={csrf_token:'test-csrf',management_token_set:true,settings:{user:'test-user',monthly_limit_yuan:8,routing_strategy:'quota_aware',cloudflare_daily_limit:90000,nodes:[]}};
+ vm.runInContext('json=async()=>fixture',ctx);vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
+ get('showSettings').onclick();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(get('managementToken').value,'');
+ ctx.fixture={management_token:'plain-key-value',management_token_set:true};
+ get('showManagementToken').onclick();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(get('managementToken').value,'plain-key-value');
+ await get('copyManagementToken').onclick();assert.equal(ctx.copied,'plain-key-value');
+ let requested=false;ctx.fetch=async(url,options)=>{requested=url.pathname==='/api/management-token/reset';assert.equal(options.headers['X-CSRF-Token'],'test-csrf');return {ok:true,json:async()=>({management_token:'new-key-value',management_token_set:true,reset:true})}};
+ await get('resetManagementToken').onclick();
+ assert.equal(requested,true);assert.equal(get('managementToken').value,'new-key-value');assert.match(get('managementTokenStatus').textContent,/旧 Key 已失效/);
 });
 
 test('four workspaces and settings shortcuts preserve pause state and active section',()=>{
