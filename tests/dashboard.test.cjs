@@ -71,6 +71,16 @@ test('management key is loaded on demand, copied and reset without touching the 
  assert.equal(requested,true);assert.equal(get('managementToken').value,'new-key-value');assert.match(get('managementTokenStatus').textContent,/旧 Key 已失效/);
 });
 
+test('management key copy falls back to a manual selection when the clipboard is blocked',async()=>{
+ const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
+ ctx.navigator={clipboard:{writeText:async()=>{throw new Error('blocked')}}};
+ let selected=false;ctx.document.execCommand=command=>command==='copy';
+ vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
+ const input=get('managementToken');input.value='plain-key-value';input.select=()=>{selected=true};
+ await get('copyManagementToken').onclick();
+ assert.equal(selected,true);assert.equal(input.type,'text');assert.match(get('managementTokenStatus').textContent,/已复制/);
+});
+
 test('four workspaces and settings shortcuts preserve pause state and active section',()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
  vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
