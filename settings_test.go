@@ -88,6 +88,28 @@ func TestNonCloudflareProviderIsRejected(t *testing.T) {
 		t.Fatal("Cloudflare node did not enter the pool with its quota scope")
 	}
 }
+func TestSettingsNeverReturnsManagementKey(t *testing.T) {
+	c, p := setupTest(t)
+	c.ManagementToken = strings.Repeat("m", 32)
+	p.configValue.Store(&c)
+	h := dashboardHandler(c, p)
+	get := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://monitor.example"+path, nil)
+		r.SetBasicAuth(c.User, c.Password)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	settings := get("/api/settings")
+	if settings.Code != 200 || strings.Contains(settings.Body.String(), c.ManagementToken) || strings.Contains(settings.Body.String(), `"management_token"`) {
+		t.Fatal("settings response exposed the management key")
+	}
+	key := get("/api/management-token")
+	if key.Code != 200 || !strings.Contains(key.Body.String(), c.ManagementToken) {
+		t.Fatal("authenticated on-demand key view failed")
+	}
+}
+
 func TestSettingsPrivateAuthenticatedAndCSRFSafe(t *testing.T) {
 	c, p := setupTest(t)
 	h := dashboardHandler(c, p)

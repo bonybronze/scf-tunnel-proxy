@@ -359,6 +359,9 @@ func (p *provider) settingsHandler(w http.ResponseWriter, r *http.Request) {
 		c := p.config()
 		s := settingsFrom(c)
 		s.Password = ""
+		// The management key is fetched only by /api/management-token so that
+		// loading the settings page never exposes the plaintext.
+		s.ManagementToken = ""
 		s.Nodes = append([]nodeConfig{}, s.Nodes...)
 		for i := range s.Nodes {
 			s.Nodes[i].Token = ""
