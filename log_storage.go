@@ -460,9 +460,9 @@ func classifyConnection(e *connectionEvent) {
 	case containsAny(s, "recently failed", "probe in progress", "maximum active", "daily request limit", "no eligible", "capacity reached"):
 		e.ErrorCategory = "local_limit"
 		e.Diagnosis = "本地退避、排队、额度或节点策略限制，并非新的云端连接失败"
-	case containsAny(s, "provider cannot reach target"):
+	case containsAny(s, "provider cannot reach target", "cannot reach target"):
 		e.ErrorCategory = "provider_target"
-		e.Diagnosis = "当前平台无法连接该目标；可能为平台限制或该路径不可达，请查看节点尝试，不能据此判断节点整体故障"
+		e.Diagnosis = "当前 Cloudflare 账号无法连接该目标；可能为平台限制、DNS 或该路径不可达，请查看节点尝试，不能据此判断账号整体故障"
 	case strings.HasPrefix(e.Target, "[") && strings.Contains(s, "network is unreachable") && strings.Contains(s, "target connection failed"):
 		e.ErrorCategory = "target_network"
 		e.Diagnosis = "云节点到此 IPv6 目标没有可用路由；入口节点网络设为 IPv4 不会将目标 IPv6 转成 IPv4"

@@ -192,6 +192,8 @@ func TestConnectionErrorCategoriesSeparatePolicyFromService(t *testing.T) {
 		{"read tcp server:10801->client:1: read: connection reset by peer", "client:1", &now, "client_disconnect"},
 		{"Failed to authenticate: User authentication failed", "client:1", nil, "authentication"},
 		{"region: target connection failed: connection refused", "client:1", nil, "target_connect"},
+		{"Cloudflare Global: HTTP 101: Cloudflare cannot reach target: proxy request failed, cannot connect to the specified address", "client:1", nil, "provider_target"},
+		{"target port 25 is not supported by Cloudflare Workers", "client:1", nil, "local_policy"},
 		{"target connection recently failed; local backoff", "client:1", nil, "local_limit"},
 		{"websocket: close 1006 (abnormal closure)", "client:1", &now, "upstream"},
 	}
