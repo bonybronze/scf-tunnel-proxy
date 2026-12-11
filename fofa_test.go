@@ -167,6 +167,20 @@ func TestFofaRetriesOneRateLimit(t *testing.T) {
 	}
 }
 
+func TestFofaErrorsRedactURLEncodedCredentials(t *testing.T) {
+	cfg := fofaConfig{Email: "user+tag@example.com", APIKey: "a/b+c=d"}
+	raw := `Get "https://fofa.info/api/v1/search/all?email=user%2Btag%40example.com&key=a%2Fb%2Bc%3Dd&page=6": context deadline exceeded`
+	got := sanitizeFofaText(raw, cfg)
+	if !strings.Contains(got, "[redacted]") {
+		t.Fatalf("redaction marker missing: %s", got)
+	}
+	for _, leaked := range []string{"user%2Btag", "user+tag@example.com", "a%2Fb", "a/b+c=d"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("credential %q leaked: %s", leaked, got)
+		}
+	}
+}
+
 func TestFofaNeverFollowsRedirects(t *testing.T) {
 	var followed atomic.Int64
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

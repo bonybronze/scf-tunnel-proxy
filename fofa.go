@@ -354,8 +354,13 @@ func parseFofaTime(value string) time.Time {
 
 func sanitizeFofaText(value string, cfg fofaConfig) string {
 	for _, secret := range []string{cfg.APIKey, cfg.Email} {
-		if secret != "" {
-			value = strings.ReplaceAll(value, secret, "[redacted]")
+		if secret == "" {
+			continue
+		}
+		for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+			if form != "" {
+				value = strings.ReplaceAll(value, form, "[redacted]")
+			}
 		}
 	}
 	if len(value) > 300 {
