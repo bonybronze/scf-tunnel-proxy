@@ -6,7 +6,7 @@ class Element {
  constructor(){this.children=[];this.textContent='';this.value='';this.style={};this.open=false;this.attributes={};this.dataset={};}
  append(...e){for(const child of e){child.parentElement=this;this.children.push(child)}}
  querySelectorAll(selector){return this.children.flatMap(child=>[...(selector==='input'?child.tag==='input':selector==='[data-name="token"]'?child.dataset.name==='token':false)?[child]:[],...child.querySelectorAll(selector)])}
- querySelector(selector){if(selector.includes(':invalid'))return this.invalidField||null;const name=selector.match(/data-name="([^"]+)"/)[1];const walk=e=>e.dataset.name===name?e:e.children.map(walk).find(Boolean);return walk(this)}
+ querySelector(selector){if(selector.includes(':invalid'))return this.invalidField||null;const match=selector.match(/data-name="([^"]+)"/);if(!match)return null;const name=match[1];const walk=e=>e.dataset.name===name?e:e.children.map(walk).find(Boolean);return walk(this)}
  replaceChildren(...e){this.children=e.flatMap(x=>x.fragment?x.children:[x])}
  setAttribute(k,v){this.attributes[k]=v}
  addEventListener(){}
@@ -22,20 +22,25 @@ function page(){
 }
 test('raw errors stay text; HTTP errors and unconnected closure never show success',()=>{
  const {ctx,get}=page();const stamp=new Date().toISOString();const raw='network unreachable <script>bad()</script>';
- ctx.rows=[{state:'connected',connected:stamp},{state:'closed',ended:stamp},{state:'closed',http_status:503},{state:'failed',http_status:200,error:raw},{state:'connected',attempts:[{error:'timeout',region:'first',started:stamp}]}].map((r,i)=>({id:i+1,source:'client',target:'example.org:443',protocol:'SOCKS5',started:stamp,uploaded:0,downloaded:0,...r}));
+ ctx.rows=[{state:'connected',connected:stamp},{state:'closed',ended:stamp},{state:'failed',error:raw},{state:'connected',attempts:[{error:'timeout',region:'first',started:stamp}]}].map((r,i)=>({id:i+1,source:'client',target:'example.org:443',protocol:'SOCKS5',started:stamp,uploaded:0,downloaded:0,...r}));
  vm.runInContext('data=rows; render()',ctx);
- const rows=get('rows').children;assert.equal(rows[0].children[6].className,'reason success');assert.equal(rows[1].children[6].className,'reason ');assert.equal(rows[2].children[6].className,'reason error');assert.equal(rows[3].children[6].textContent,raw);rows[4].onclick();assert.match(get('detailText').textContent,/timeout/);
+ const rows=get('rows').children;assert.equal(rows[0].children[6].className,'reason success');assert.equal(rows[1].children[6].className,'reason ');assert.equal(rows[2].children[6].className,'reason error');assert.equal(rows[2].children[6].textContent,raw);rows[3].onclick();assert.match(get('detailText').textContent,/timeout/);
 });
-test('pool distinguishes local uptime, selectable nodes and successful upstream evidence',()=>{
- const {ctx,get}=page();ctx.stats={readiness:'blocked',eligible_nodes:0,enabled_nodes:1,free_nodes:1,paid_nodes:0,uptime_seconds:90061,version:'test',nodes:[{region:'vendor-a',provider:'custom',free:true,status:'Unverified',connections:0}]};
- vm.runInContext('renderPool(stats)',ctx);assert.match(get('poolHealth').textContent,/暂无可选/);assert.match(get('uptime').textContent,/1 天 1 小时 1 分钟/);assert.match(get('nodes').children[0].children[1].textContent,/尚未验证/);
- ctx.stats.eligible_nodes=1;ctx.stats.readiness='ready';ctx.stats.nodes[0].status='Healthy';ctx.stats.nodes[0].last_success_at=new Date().toISOString();vm.runInContext('renderPool(stats)',ctx);assert.match(get('poolHealth').textContent,/1 个节点可尝试/);assert.match(get('nodes').children[0].children[3].textContent,/最近成功/);
+test('pool distinguishes entry uptime, selectable proxies and successful health evidence',()=>{
+ const {ctx,get}=page();
+ const stats={uptime_seconds:90061,version:'test',max_connections:64,opening_or_active:0,pool:{readiness:'blocked',eligible:0,healthy:0,total:1,min_healthy:100,below_target:true},pool_settings:{selection:'weighted',max_per_proxy:4,min_healthy:100}};
+ const rows=[{id:'1.1.1.1:1080',host:'1.1.1.1',port:1080,country:'CN',source:'fofa',status:'unknown',successes:0,failures:0,active:0}];
+ vm.runInContext('renderPool(stats,rows,false,1)',Object.assign(ctx,{stats,rows}));
+ assert.match(get('poolHealth').textContent,/暂无可用节点/);assert.match(get('uptime').textContent,/1 天 1 小时 1 分钟/);assert.equal(get('poolCount').textContent,'0 / 100');assert.match(get('nodes').children[0].children[1].textContent,/等待验证/);
+ stats.pool.eligible=1;stats.pool.healthy=1;stats.pool.readiness='ready';stats.pool.below_target=false;rows[0].status='healthy';rows[0].last_success=new Date().toISOString();rows[0].latency_ms=88;
+ vm.runInContext('renderPool(stats,rows,false,1)',ctx);
+ assert.match(get('poolHealth').textContent,/可用节点达到目标/);assert.match(get('nodes').children[0].children[3].textContent,/最近成功/);assert.match(get('nodes').children[0].children[2].textContent,/延迟 88 ms/);
 });
-test('empty pool explains why a running local entry cannot forward traffic',()=>{
- const {ctx,get}=page();ctx.stats={readiness:'blocked',eligible_nodes:0,enabled_nodes:0,nodes:[]};
- vm.runInContext('renderPool(stats)',ctx);
- assert.match(get('poolHealthDetail').textContent,/尚未配置上游.*不能转发/);
- assert.equal(get('nodes').children.length,0);
+test('empty pool explains how FOFA discovery starts the pool',()=>{
+ const {ctx,get}=page();ctx.stats={uptime_seconds:0,version:'test',pool:{readiness:'empty',eligible:0,healthy:0,total:0,min_healthy:100,below_target:true},pool_settings:{selection:'weighted',max_per_proxy:4,min_healthy:100}};
+ vm.runInContext('renderPool(stats,[],false,0)',ctx);
+ assert.match(get('poolHealthDetail').textContent,/尚未发现代理.*设置 → FOFA 抓取/);
+ assert.equal(get('nodes').children.length,1);assert.match(get('nodes').children[0].textContent,/代理池为空/);
 });
 test('settings script initializes and navigation opens the editable page',()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
@@ -43,22 +48,31 @@ test('settings script initializes and navigation opens the editable page',()=>{
  get('showSettings').onclick();assert.equal(get('monitorView').hidden,true);assert.equal(get('settingsView').hidden,false);assert.equal(get('showSettings').attributes['aria-pressed'],'true');assert.equal(get('saveSettings').disabled,true);
  get('showMonitor').onclick();assert.equal(get('monitorView').hidden,false);assert.equal(get('settingsView').hidden,true);
 });
-
-test('configuration loads, keeps edits across views and sends Cloudflare nodes only',async()=>{
+const fixture={csrf_token:'test-csrf',fofa_api_key_set:true,management_token_set:true,settings:{
+ user:'test-user',password:'',target_allow:['api.example.com'],target_deny:[],target_ports:[443],upstream_network:'auto',
+ pool:{state_path:'/var/lib/cloudproxypool/pool.json',max_size:5000,min_healthy:100,max_per_proxy:4,selection:'weighted'},
+ fofa:{enabled:true,base_url:'https://fofa.info',email:'ops@example.com',query:'protocol="socks5" && banner="Method:No Authentication"',page_size:1000,max_pages:5,max_results:5000,interval_minutes:360,min_refresh_minutes:10,timeout_seconds:20,max_age_days:30},
+ health:{disabled:false,interval_seconds:300,timeout_seconds:10,concurrency:32,canaries:['www.cloudflare.com:443','example.com:443'],failure_threshold:2,cooldown_seconds:300,max_backoff_seconds:3600,evict_after_failures:12,evict_after_hours:168},
+ logging:{enabled:true,max_file_mb:5,backups:2}}};
+test('configuration loads, keeps edits across views and posts the FOFA pool schema',async()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
- ctx.fixture={csrf_token:'test-csrf',settings:{user:'test-user',monthly_limit_yuan:8,routing_strategy:'quota_aware',cloudflare_daily_limit:90000,nodes:[{provider:'cloudflare',region:'cf-a',url:'wss://example.org/tunnel',quota_group:'cf-account-a'}]}};
+ ctx.fixture=fixture;
  vm.runInContext('json=async()=>fixture',ctx);vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
  get('showSettings').onclick();await new Promise(resolve=>setImmediate(resolve));
- assert.equal(get('saveSettings').disabled,false);assert.equal(get('nodeEditors').children.length,1);assert.equal(get('configUser').value,'test-user');
- get('configBudget').value='6';get('showMonitor').onclick();get('showSettings').onclick();assert.equal(get('configBudget').value,'6');
- let payload;ctx.fetch=async(url,options)=>{payload=JSON.parse(options.body);return {ok:true,json:async()=>({saved:true})}};
+ assert.equal(get('saveSettings').disabled,false);assert.equal(get('configUser').value,'test-user');assert.equal(get('configPoolMinHealthy').value,100);
+ assert.equal(get('configFofaEmail').value,'ops@example.com');assert.equal(get('configFofaKey').value,'');assert.match(get('configHealthCanaries').value,/www.cloudflare.com:443/);
+ get('configPoolMaxSize').value='4000';get('showMonitor').onclick();get('showSettings').onclick();assert.equal(get('configPoolMaxSize').value,'4000');
+ let payload;ctx.fetch=async(url,options)=>{assert.equal(url.pathname,'/api/settings');assert.equal(options.headers['X-CSRF-Token'],'test-csrf');payload=JSON.parse(options.body);return {ok:true,json:async()=>({saved:true})}};
  await get('settingsForm').onsubmit({preventDefault(){}});
- assert.equal(payload.monthly_limit_yuan,6);assert.equal(payload.routing_strategy,'quota_aware');assert.equal(payload.nodes[0].provider,'cloudflare');assert.equal(payload.nodes[0].quota_group,'cf-account-a');assert.equal(payload.nodes[0].rates,undefined);assert.equal(get('settingsFields').disabled,false);assert.match(get('saveStatus').textContent,/已保存/);
+ assert.equal(payload.pool.max_size,4000);assert.equal(payload.pool.state_path,'/var/lib/cloudproxypool/pool.json');assert.equal(payload.pool.selection,'weighted');
+ assert.equal(payload.fofa.email,'ops@example.com');assert.equal(payload.fofa.query,'protocol="socks5" && banner="Method:No Authentication"');assert.equal(payload.fofa.api_key,'');
+ assert.deepEqual(payload.health.canaries,['www.cloudflare.com:443','example.com:443']);assert.equal(payload.health.concurrency,32);
+ assert.deepEqual(payload.target_allow,['api.example.com']);assert.deepEqual(payload.target_ports,[443]);assert.equal(payload.management_token,undefined);
+ assert.equal(get('settingsFields').disabled,false);assert.match(get('saveStatus').textContent,/已保存/);
 });
-
 test('management key is loaded on demand, copied and reset without touching the login password',async()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return true}};ctx.navigator={clipboard:{writeText:async text=>{ctx.copied=text}}};
- ctx.fixture={csrf_token:'test-csrf',management_token_set:true,settings:{user:'test-user',monthly_limit_yuan:8,routing_strategy:'quota_aware',cloudflare_daily_limit:90000,nodes:[]}};
+ ctx.fixture=fixture;
  vm.runInContext('json=async()=>fixture',ctx);vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
  get('showSettings').onclick();await new Promise(resolve=>setImmediate(resolve));
  assert.equal(get('managementToken').value,'');
@@ -70,7 +84,6 @@ test('management key is loaded on demand, copied and reset without touching the 
  await get('resetManagementToken').onclick();
  assert.equal(requested,true);assert.equal(get('managementToken').value,'new-key-value');assert.match(get('managementTokenStatus').textContent,/旧 Key 已失效/);
 });
-
 test('management key copy falls back to a manual selection when the clipboard is blocked',async()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
  ctx.navigator={clipboard:{writeText:async()=>{throw new Error('blocked')}}};
@@ -80,27 +93,26 @@ test('management key copy falls back to a manual selection when the clipboard is
  await get('copyManagementToken').onclick();
  assert.equal(selected,true);assert.equal(input.type,'text');assert.match(get('managementTokenStatus').textContent,/已复制/);
 });
-
 test('four workspaces and settings shortcuts preserve pause state and active section',()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
  vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
- for(const [button,view,title]of [['showConnections','connectionsView','连接记录'],['showNodes','nodesView','上游节点'],['showMonitor','monitorView','运行概览']]){
+ for(const [button,view,title]of [['showConnections','connectionsView','连接记录'],['showNodes','nodesView','代理池'],['showMonitor','monitorView','运行概览']]){
   get(button).onclick();assert.equal(get(view).hidden,false);assert.equal(get('pageTitle').textContent,title);
   for(const other of ['monitorView','connectionsView','nodesView','settingsView'].filter(x=>x!==view))assert.equal(get(other).hidden,true);
  }
- get('manageNodes').onclick();assert.equal(get('settingsView').hidden,false);assert.equal(get('settingsNodes').hidden,false);assert.equal(get('settingsAccount').hidden,true);
- get('tabLogs').onclick();assert.equal(get('settingsLogs').hidden,false);assert.equal(get('settingsNodes').hidden,true);
+ get('manageNodes').onclick();assert.equal(get('settingsView').hidden,false);assert.equal(get('settingsFofa').hidden,false);assert.equal(get('settingsAccount').hidden,true);
+ get('tabLogs').onclick();assert.equal(get('settingsLogs').hidden,false);assert.equal(get('settingsFofa').hidden,true);
  vm.runInContext('paused=true',ctx);get('showConnections').onclick();assert.match(get('live').textContent,/已暂停/);assert.equal(get('pause').hidden,false);
 });
 test('save reveals the first invalid field in a hidden settings group without posting',async()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
- ctx.fixture={csrf_token:'test',settings:{user:'demo',nodes:[]}};
+ ctx.fixture=fixture;
  vm.runInContext('json=async()=>fixture',ctx);vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
  get('showSettings').onclick();await new Promise(resolve=>setImmediate(resolve));
- let reported=false,posted=false;const invalid={closest:()=>({id:'settingsNodes'}),reportValidity:()=>{reported=true}};
+ let reported=false,posted=false;const invalid={closest:()=>({id:'settingsFofa'}),reportValidity:()=>{reported=true}};
  get('settingsForm').invalidField=invalid;ctx.fetch=async()=>{posted=true};
  await get('settingsForm').onsubmit({preventDefault(){}});
- assert.equal(reported,true);assert.equal(posted,false);assert.equal(get('settingsNodes').hidden,false);assert.equal(get('settingsAccount').hidden,true);assert.equal(get('saveSettings').disabled,false);
+ assert.equal(reported,true);assert.equal(posted,false);assert.equal(get('settingsFofa').hidden,false);assert.equal(get('settingsAccount').hidden,true);assert.equal(get('saveSettings').disabled,false);
 });
 test('recent activity is bounded, ordered and opens literal error details',()=>{
  const {ctx,get}=page();ctx.fixture=Array.from({length:10},(_,i)=>({id:i+1,started:new Date(2026,0,1,0,0,i).toISOString(),source:'client',target:'example.org:443',state:'failed',protocol:'SOCKS5',uploaded:0,downloaded:0,error:'raw <script>bad()</script>'}));

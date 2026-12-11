@@ -1,10 +1,24 @@
 #!/usr/bin/env python3
-"""Authenticated local checks. Never contacts upstream nodes or targets."""
+"""Authenticated local checks. Never contacts upstream proxies or targets."""
 import base64
 import json
+import os
 from pathlib import Path
 import socket
 import urllib.request
+
+PRIMARY_CONFIG = Path("/etc/scf-tunnel-proxy/agent.json")
+LEGACY_CONFIG = Path("/etc/cloudproxypool/tunnel.json")
+
+
+def config_path():
+    """Support both the generic installer and the historical service name."""
+    override = os.environ.get("CLOUDPROXY_CONFIG")
+    if override:
+        return Path(override)
+    if PRIMARY_CONFIG.exists():
+        return PRIMARY_CONFIG
+    return LEGACY_CONFIG
 
 
 def address(value):
@@ -17,14 +31,27 @@ def address(value):
     return host, int(port)
 
 
+def settings_path(config, config_path):
+    if config.get("settings_path"):
+        return Path(config["settings_path"])
+    if config.get("data_dir"):
+        return Path(config["data_dir"]) / "settings.json"
+    beside = Path(config_path).with_name("settings.json")
+    if beside.exists():
+        return beside
+    legacy = Path("/var/lib/cloudproxypool/settings.json")
+    if legacy.exists():
+        return legacy
+    return beside
+
+
 def check(config_path):
     config = json.loads(Path(config_path).read_text())
-    settings = config.get("settings_path")
-    if not settings and config.get("ledger_path"):
-        settings = str(Path(config["ledger_path"]).with_name("settings.json"))
-    if settings and Path(settings).exists():
-        overrides = json.loads(Path(settings).read_text())
-        config["user"], config["password"] = overrides["user"], overrides["password"]
+    overlay = settings_path(config, config_path)
+    if overlay.exists():
+        overrides = json.loads(overlay.read_text())
+        if overrides.get("user") and overrides.get("password"):
+            config["user"], config["password"] = overrides["user"], overrides["password"]
     host, port = address(config["dashboard_addr"])
     url_host = "[" + host + "]" if ":" in host else host
     request = urllib.request.Request(f"http://{url_host}:{port}/api/stats")
@@ -34,21 +61,22 @@ def check(config_path):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(request, timeout=5) as response:
         stats = json.load(response)
-    if not isinstance(stats.get("nodes"), list) or stats.get("mode") != "tcp-tunnel-no-mitm":
+    if not isinstance(stats.get("pool"), dict):
         raise ValueError("invalid local status")
-    for key in ("http_addr", "socks_addr"):
-        with socket.create_connection(address(config[key]), timeout=5):
-            pass
+    # Only the SOCKS5 entry should listen; 10800 HTTP/CONNECT was removed.
+    with socket.create_connection(address(config["socks_addr"]), timeout=5):
+        pass
     return stats
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="/etc/scf-tunnel-proxy/agent.json")
+    parser.add_argument("--config", default=str(config_path()))
     args = parser.parse_args()
     try:
         stats = check(args.config)
-        print(json.dumps({"local_service": "ok", "upstream_readiness": stats.get("readiness", "unknown"),
-                          "eligible_nodes": stats.get("eligible_nodes"), "version": stats.get("version")}))
+        pool = stats.get("pool", {})
+        print(json.dumps({"local_service": "ok", "upstream_readiness": pool.get("readiness", "unknown"),
+                          "eligible_nodes": pool.get("eligible"), "version": stats.get("version")}))
     except Exception as error:
         raise SystemExit("Local health check failed: " + type(error).__name__)

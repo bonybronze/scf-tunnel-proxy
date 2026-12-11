@@ -4,18 +4,15 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
-	"log"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/armon/go-socks5"
 )
 
 const historyLimit = 1000
@@ -38,11 +35,13 @@ type connectionEvent struct {
 	HTTPStatus    int                 `json:"http_status,omitempty"`
 	Attempts      []connectionAttempt `json:"attempts"`
 }
+
 type connectionAttempt struct {
 	Region  string    `json:"region"`
 	Started time.Time `json:"started"`
 	Error   string    `json:"error,omitempty"`
 }
+
 type connectionLog struct {
 	sink      *eventSink
 	secretsMu sync.RWMutex
@@ -53,19 +52,19 @@ type connectionLog struct {
 	secrets   []string
 	omitted   uint64
 }
+
 type connectionRecord struct {
 	log   *connectionLog
 	event *connectionEvent
 }
+
 type connectionContextKey struct{}
 
 func newConnectionLog(c agentConfig) *connectionLog {
-	secrets := []string{c.Password, c.Token, c.ManagementToken}
-	for _, n := range c.Nodes {
-		secrets = append(secrets, n.URL, n.Token, n.AccessCookie)
-	}
+	secrets := []string{c.Password, c.ManagementToken, c.Fofa.APIKey}
 	return &connectionLog{active: make(map[uint64]*connectionEvent), secrets: secrets}
 }
+
 func (l *connectionLog) redact(s string) string {
 	l.secretsMu.RLock()
 	defer l.secretsMu.RUnlock()
@@ -76,6 +75,27 @@ func (l *connectionLog) redact(s string) string {
 	}
 	return s
 }
+
+func (l *connectionLog) addSecrets(c agentConfig) {
+	l.secretsMu.Lock()
+	defer l.secretsMu.Unlock()
+	for _, value := range []string{c.Password, c.ManagementToken, c.Fofa.APIKey} {
+		if value == "" {
+			continue
+		}
+		found := false
+		for _, old := range l.secrets {
+			if old == value {
+				found = true
+				break
+			}
+		}
+		if !found {
+			l.secrets = append(l.secrets, value)
+		}
+	}
+}
+
 func (l *connectionLog) clean(s string) string {
 	s = l.redact(s)
 	if len(s) > 1024 {
@@ -88,6 +108,7 @@ func (l *connectionLog) clean(s string) string {
 		return r
 	}, s)
 }
+
 func (l *connectionLog) begin(source, protocol string) *connectionRecord {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -101,6 +122,7 @@ func (l *connectionLog) begin(source, protocol string) *connectionRecord {
 	l.active[e.ID] = e
 	return &connectionRecord{l, e}
 }
+
 func (r *connectionRecord) update(fn func(*connectionEvent)) {
 	if r == nil {
 		return
@@ -111,9 +133,11 @@ func (r *connectionRecord) update(fn func(*connectionEvent)) {
 		fn(r.event)
 	}
 }
+
 func (r *connectionRecord) target(target, state string) {
 	r.update(func(e *connectionEvent) { e.Target = r.log.clean(target); e.State = state })
 }
+
 func (r *connectionRecord) attempt(region string) {
 	r.update(func(e *connectionEvent) {
 		e.Region = r.log.clean(region)
@@ -121,6 +145,7 @@ func (r *connectionRecord) attempt(region string) {
 		e.Attempts = append(e.Attempts, connectionAttempt{Region: e.Region, Started: time.Now()})
 	})
 }
+
 func (r *connectionRecord) attemptError(err error) {
 	if err != nil {
 		r.update(func(e *connectionEvent) {
@@ -130,6 +155,7 @@ func (r *connectionRecord) attemptError(err error) {
 		})
 	}
 }
+
 func (r *connectionRecord) connected(region string) {
 	r.update(func(e *connectionEvent) {
 		t := time.Now()
@@ -142,9 +168,47 @@ func (r *connectionRecord) connected(region string) {
 		}
 	})
 }
+
 func (r *connectionRecord) traffic(up, down int) {
 	r.update(func(e *connectionEvent) { e.Uploaded += int64(up); e.Downloaded += int64(down) })
 }
+
+func (r *connectionRecord) categoryFor(err error) {
+	cat, diag := "upstream", "上游代理建连或传输异常"
+	var proxyErr *proxyDialError
+	switch {
+	case errors.As(err, &proxyErr):
+		switch proxyErr.Category {
+		case proxyCategoryTarget:
+			cat, diag = "target_connect", "目标 DNS/TCP 建连失败；仅在当前上游上退避，不代表代理池整体故障"
+		case proxyCategoryTimeout:
+			cat, diag = "upstream", "上游代理握手或 CONNECT 超时；仅影响该代理的后续选择"
+		case proxyCategoryAuth:
+			cat, diag = "upstream", "上游代理要求认证，已被无认证 SOCKS5 池拒绝"
+		case proxyCategoryConnect:
+			cat, diag = "upstream", "无法连接上游代理端口；代理已按失败退避"
+		case proxyCategoryProtocol:
+			cat, diag = "upstream", "上游不是可用的无认证 SOCKS5 服务；代理已按失败退避"
+		}
+	case strings.Contains(err.Error(), "no eligible upstream"):
+		cat, diag = "local_limit", "当前没有通过健康检查且有并发空位的上游；这不是单个目标故障"
+	case strings.Contains(err.Error(), "maximum active connections"):
+		cat, diag = "local_limit", "入口并发连接已达上限，请稍后重试"
+	case strings.Contains(err.Error(), "recently failed"), strings.Contains(err.Error(), "probe in progress"):
+		cat, diag = "local_limit", "目标最近失败或正在探测，本地短暂退避"
+	case strings.Contains(err.Error(), "target rejected"), strings.Contains(err.Error(), "private/local"),
+		strings.Contains(err.Error(), "port 25"), strings.Contains(err.Error(), "invalid target"),
+		strings.Contains(err.Error(), "requires host:port"), strings.Contains(err.Error(), "SOCKS command unsupported"):
+		cat, diag = "local_policy", "目标范围、端口或地址被本地安全规则拒绝"
+	case strings.Contains(err.Error(), "authentication failed"), strings.Contains(err.Error(), "no supported authentication"):
+		cat, diag = "authentication", "入口 SOCKS5 认证失败或客户端未提供用户名密码"
+	}
+	r.update(func(e *connectionEvent) {
+		e.ErrorCategory = cat
+		e.Diagnosis = diag
+	})
+}
+
 func (r *connectionRecord) finish(err error) {
 	if r == nil {
 		return
@@ -174,6 +238,7 @@ func (r *connectionRecord) finish(err error) {
 	}
 	l.recent = append(l.recent, *e)
 }
+
 func (l *connectionLog) snapshot() map[string]any {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -196,54 +261,10 @@ func (l *connectionLog) snapshot() map[string]any {
 	})
 	return map[string]any{"connections": rows, "active": len(l.active), "history_limit": historyLimit, "omitted": l.omitted, "server_time": time.Now()}
 }
+
 func recordFrom(ctx context.Context) *connectionRecord {
 	r, _ := ctx.Value(connectionContextKey{}).(*connectionRecord)
 	return r
-}
-
-// Each accepted socket owns its record, including failed authentication/handshakes.
-type observedRules struct {
-	r    *connectionRecord
-	conn net.Conn
-}
-
-func (o observedRules) Allow(ctx context.Context, req *socks5.Request) (context.Context, bool) {
-	o.conn.SetDeadline(time.Time{})
-	o.r.target(req.DestAddr.Address(), "queued")
-	ctx = context.WithValue(ctx, connectionContextKey{}, o.r)
-	if req.Command != socks5.ConnectCommand {
-		o.r.finish(fmt.Errorf("SOCKS command unsupported: only TCP CONNECT is available"))
-		return ctx, false
-	}
-	return ctx, true
-}
-func serveObservedSOCKS(listener net.Listener, c agentConfig, p *provider) error {
-	logger := log.New(&limitedSOCKSLog{}, "SOCKS5 ", log.LstdFlags)
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return err
-		}
-		go func() {
-			c := p.config()
-			r := p.connections.begin(conn.RemoteAddr().String(), "SOCKS5")
-			if r == nil {
-				conn.Close()
-				return
-			}
-			conn.SetDeadline(time.Now().Add(15 * time.Second))
-			server, err := socks5.New(&socks5.Config{Resolver: remoteResolver{}, Credentials: socks5.StaticCredentials{c.User: c.Password}, Rules: observedRules{r, conn}, Dial: p.dial, Logger: logger})
-			if err == nil {
-				err = server.ServeConn(conn)
-			} else {
-				conn.Close()
-			}
-			if err == io.EOF {
-				err = nil
-			}
-			r.finish(err)
-		}()
-	}
 }
 
 //go:embed dashboard.html
@@ -258,13 +279,19 @@ var dashboardCSS string
 //go:embed settings.js
 var settingsJS string
 
-func dashboardHandler(c agentConfig, p *provider) http.Handler {
+func dashboardHandler(c agentConfig, a *agent) http.Handler {
 	sessions := dashboardSessions{items: make(map[string]dashboardSession), loginTokens: make(map[string]time.Time)}
 	origin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/settings", p.settingsHandler)
-	mux.HandleFunc("/api/management-token", p.managementTokenHandler)
-	mux.HandleFunc("/api/management-token/reset", p.managementTokenHandler)
+	mux.HandleFunc("/api/settings", a.settingsHandler)
+	mux.HandleFunc("/api/management-token", a.managementTokenHandler)
+	mux.HandleFunc("/api/management-token/reset", a.managementTokenHandler)
+	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(a.stats()) })
+	mux.HandleFunc("/api/pool", func(w http.ResponseWriter, r *http.Request) { a.poolJSON(w, r) })
+	mux.HandleFunc("/api/pool/action", a.poolActionHandler)
+	mux.HandleFunc("/api/actions/scrape", a.scrapeHandler)
+	mux.HandleFunc("/api/actions/check", a.checkHandler)
+	mux.HandleFunc("/api/connections", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(a.connections.snapshot()) })
 	mux.HandleFunc("/dashboard.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		io.WriteString(w, dashboardJS)
@@ -277,8 +304,6 @@ func dashboardHandler(c agentConfig, p *provider) http.Handler {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		io.WriteString(w, settingsJS)
 	})
-	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(p.stats()) })
-	mux.HandleFunc("/api/connections", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(p.connections.snapshot()) })
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -293,7 +318,7 @@ func dashboardHandler(c agentConfig, p *provider) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		c := p.config()
+		c := a.config()
 		switch r.URL.Path {
 		case "/login", "/logout":
 			if err := origin.Check(r); err != nil {
@@ -325,76 +350,119 @@ func dashboardHandler(c agentConfig, p *provider) http.Handler {
 		}
 		user, pass, ok := r.BasicAuth()
 		if !hasSession && !validManagementToken(c, r.Header.Get("Authorization")) && !(ok && validCredentials(c, user, pass)) {
-			// Explicit Basic credentials remain supported for local health and API clients.
-			// Only challenge a client which already opted in to Basic authentication.
 			if ok {
 				w.Header().Set("WWW-Authenticate", `Basic realm="CloudProxy", charset="UTF-8"`)
 			}
 			http.Error(w, "Authentication required", 401)
 			return
 		}
-		if r.Method != "GET" && !((r.URL.Path == "/api/settings" || r.URL.Path == "/api/management-token/reset") && r.Method == "POST") {
-			w.Header().Set("Allow", "GET")
-			http.Error(w, "Method not allowed", 405)
-			return
+		mutating := r.Method == http.MethodPost
+		if mutating {
+			switch r.URL.Path {
+			case "/api/settings", "/api/management-token/reset", "/api/pool/action", "/api/actions/scrape", "/api/actions/check":
+			default:
+				w.Header().Set("Allow", "GET")
+				http.Error(w, "Method not allowed", 405)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		mux.ServeHTTP(w, r)
 	})
 }
 
-// HTTP requests have separate records even when Transport reuses a TCP tunnel.
-func observedHTTPContext(ctx context.Context, r *connectionRecord) context.Context {
-	ctx = context.WithValue(ctx, connectionContextKey{}, r)
-	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		if s, ok := info.Conn.(*wsStream); ok {
-			r.connected(s.region)
-		}
-	}})
-}
-
-type observedBody struct {
-	io.ReadCloser
-	r *connectionRecord
-}
-
-func (b observedBody) Read(p []byte) (int, error) {
-	n, e := b.ReadCloser.Read(p)
-	b.r.traffic(n, 0)
-	return n, e
-}
-
-type observedWriter struct {
-	io.Writer
-	r *connectionRecord
-}
-
-func (w observedWriter) Write(p []byte) (int, error) {
-	n, e := w.Writer.Write(p)
-	w.r.traffic(0, n)
-	return n, e
-}
-
-func (l *connectionLog) addSecrets(c agentConfig) {
-	l.secretsMu.Lock()
-	defer l.secretsMu.Unlock()
-	values := []string{c.Password, c.Token, c.ManagementToken}
-	for _, n := range c.Nodes {
-		values = append(values, n.URL, n.Token, n.AccessCookie)
-	}
-	for _, v := range values {
-		if v == "" {
-			continue
-		}
-		found := false
-		for _, old := range l.secrets {
-			if old == v {
-				found = true
-				break
-			}
-		}
-		if !found {
-			l.secrets = append(l.secrets, v)
+func (a *agent) poolJSON(w http.ResponseWriter, r *http.Request) {
+	limit := 500
+	if value := r.URL.Query().Get("limit"); value != "" {
+		if parsed, err := strconv.Atoi(value); err == nil && parsed > 0 && parsed <= 5000 {
+			limit = parsed
 		}
 	}
+	now := time.Now()
+	all := a.pool.snapshot(now)
+	truncated := false
+	rows := all
+	if len(rows) > limit {
+		rows = rows[:limit]
+		truncated = true
+	}
+	cfg := a.config()
+	json.NewEncoder(w).Encode(map[string]any{
+		"summary":      a.pool.summary(now),
+		"proxies":      rows,
+		"total_rows":   len(all),
+		"truncated":    truncated,
+		"fofa":         a.fofa.status(cfg.Fofa.Enabled, cfg.Fofa),
+		"save_error":   a.pool.saveError(),
+		"server_time":  now,
+		"upstream_net": cfg.UpstreamNetwork,
+	})
+}
+
+func (a *agent) poolActionHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !authorizeManagementMutation(w, r, a.csrf) {
+		return
+	}
+	var payload struct {
+		ID     string `json:"id"`
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&payload); err != nil {
+		http.Error(w, "请求 JSON 无效", 400)
+		return
+	}
+	if _, _, err := net.SplitHostPort(payload.ID); err != nil {
+		http.Error(w, "代理 ID 必须是 host:port", 400)
+		return
+	}
+	ok := false
+	switch payload.Action {
+	case "disable":
+		ok = a.pool.setDisabled(payload.ID, true)
+	case "enable":
+		ok = a.pool.setDisabled(payload.ID, false)
+	case "delete":
+		ok = a.pool.remove(payload.ID)
+	case "check":
+		ok = a.pool.forceCheck(payload.ID)
+	default:
+		http.Error(w, "未知操作", 400)
+		return
+	}
+	if !ok {
+		http.Error(w, "代理不存在或操作不可用", 404)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "action": payload.Action, "id": payload.ID})
+}
+
+func (a *agent) scrapeHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !authorizeManagementMutation(w, r, a.csrf) {
+		return
+	}
+	if err := a.triggerScrape(true); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"started": true})
+}
+
+func (a *agent) checkHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !authorizeManagementMutation(w, r, a.csrf) {
+		return
+	}
+	scheduled := a.pool.forceCheckAll()
+	json.NewEncoder(w).Encode(map[string]any{"scheduled": scheduled})
 }

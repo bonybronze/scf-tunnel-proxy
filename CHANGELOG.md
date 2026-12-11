@@ -2,6 +2,19 @@
 
 ## 未发布
 
+- **破坏性调整：改为 FOFA 发现的无认证 SOCKS5 代理池。** 删除 Cloudflare Worker/WSS 隧道、节点模式、配额组、费用账本、HTTP/CONNECT 入口和云部署工具；旧基础配置字段会被明确拒绝。
+- 唯一入口为 `10801` 上的认证 SOCKS5，`10800` 不再监听；控制台仍为 `127.0.0.1:8081`。
+- 只接受无认证 SOCKS5 上游。健康检查执行 SOCKS5 握手、CONNECT 和带证书校验的 TLS 金丝雀，不查询出口 IP；连续失败进入指数退避，长期失效淘汰。
+- 代理池按 `host:port` 去重，状态写入权限 0600 的 `pool.json`（临时文件 + fsync + rename）；默认容量 5000、可用目标 100、每上游并发 4。
+- 新连接按健康度+延迟加权或轮换选择；每个 TCP 连接固定一个上游，重试只发生在客户端收到 SOCKS5 成功之前，绝不重放应用字节。
+- 页面新增 FOFA 邮箱/API Key、查询语法、分页、间隔、超时和结果时效配置；FOFA Key 不回显、不写日志，请求固定 HTTPS 且禁止重定向。
+- 保留私网/保留目标、`target_allow`/`target_deny`/`target_ports` 和 25 端口拒绝；目标 CONNECT 失败按“目标+上游”退避，不判死代理。
+- 单连接最长 2 小时、空闲 15 分钟；全局并发默认 64，每个上游并发上限可配置。
+- 新增 `docs/MIGRATION.md`，说明从旧 Cloudflare/云函数部署迁移、备份、监听切换和回滚。
+- 保留 `ops/totp.py` 及测试，用于验证泄漏 MFA 共享密钥的影响。
+
+## 历史记录：Cloudflare-only 尝试（未发布，已被替代）
+
 - **破坏性调整：项目改为 Cloudflare-only。** 移除腾讯云 SCF、腾讯云 EdgeOne、阿里云 ESA、火山 veFaaS 与通用 `custom` 上游的代码、部署器和页面选项；旧配置中的这些节点会被拒绝，需要替换为 Cloudflare Worker。
 - 用 `quota_group` 表示 Cloudflare 账号并分别持久化每日额度；新增 `quota_aware`（按账号剩余额度粘性优先）与 `round_robin`（每个新连接轮换），旧 `free_first` 自动迁移为 `quota_aware`。
 - 删除 EdgeOne 协议 5 流、SCF 云函数部署器、账单同步和页面 SCF 账单显示；Worker 部署仍由 `deploy/cloudflare.py` 完成。

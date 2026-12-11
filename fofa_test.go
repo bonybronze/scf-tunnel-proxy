@@ -1,0 +1,140 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestParseFofaResultShapes(t *testing.T) {
+	cases := []struct {
+		raw     string
+		host    string
+		port    int
+		country string
+		hasDate bool
+		ok      bool
+	}{
+		{`["1.2.3.4","1080","CN","2026-01-02 03:04:05"]`, "1.2.3.4", 1080, "CN", true, true},
+		{`"5.6.7.8:1081"`, "5.6.7.8", 1081, "", false, true},
+		{`{"ip":"9.9.9.9","port":"1082","country":"US","lastupdatetime":"2026-01-01"}`, "9.9.9.9", 1082, "US", true, true},
+		{`"not-an-address"`, "", 0, "", false, false},
+		{`[]`, "", 0, "", false, false},
+	}
+	for _, item := range cases {
+		got, ok := parseFofaResult(json.RawMessage(item.raw))
+		if ok != item.ok {
+			t.Fatalf("%s: ok=%t", item.raw, ok)
+		}
+		if !ok {
+			continue
+		}
+		if got.Host != item.host || got.Port != item.port || got.Country != item.country || got.LastUpdate.IsZero() != !item.hasDate {
+			t.Fatalf("%s: %+v", item.raw, got)
+		}
+	}
+}
+
+func TestFofaSearchPaginationHeadersAndDedupe(t *testing.T) {
+	const query = `protocol="socks5" && country="CN"`
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		q := r.URL.Query()
+		if q.Get("email") != "user@example.com" || q.Get("key") != "secret-key" {
+			t.Errorf("credentials missing from request")
+		}
+		qb, _ := base64.StdEncoding.DecodeString(q.Get("qbase64"))
+		if string(qb) != query {
+			t.Errorf("qbase64 decoded to %q", qb)
+		}
+		if q.Get("fields") != "ip,port,country,lastupdatetime" {
+			t.Errorf("unexpected fields %q", q.Get("fields"))
+		}
+		switch q.Get("page") {
+		case "1":
+			json.NewEncoder(w).Encode(map[string]any{
+				"error": false,
+				"results": []any{
+					[]string{"1.2.3.4", "1080", "CN", "2026-01-01 00:00:00"},
+					[]string{"1.2.3.4", "1080", "CN", "2026-01-01 00:00:00"},
+				},
+			})
+		case "2":
+			json.NewEncoder(w).Encode(map[string]any{
+				"error":   false,
+				"results": []any{[]string{"5.6.7.8", "1081", "CN", "2026-01-01 00:00:00"}},
+			})
+		default:
+			json.NewEncoder(w).Encode(map[string]any{"error": false, "results": []any{}})
+		}
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	results, pages, err := f.search(context.Background(), fofaConfig{
+		BaseURL: server.URL, Email: "user@example.com", APIKey: "secret-key", Query: query,
+		PageSize: 2, MaxPages: 5, MaxResults: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages != 2 || len(results) != 2 || requests.Load() != 2 {
+		t.Fatalf("pages=%d results=%d requests=%d", pages, len(results), requests.Load())
+	}
+	if results[0].Host != "1.2.3.4" || results[1].Host != "5.6.7.8" {
+		t.Fatalf("unexpected results %+v", results)
+	}
+}
+
+func TestFofaNeverFollowsRedirects(t *testing.T) {
+	var followed atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Add(1)
+		json.NewEncoder(w).Encode(map[string]any{"error": false, "results": []any{}})
+	}))
+	defer other.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/leak", http.StatusFound)
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	_, _, err := f.search(context.Background(), fofaConfig{
+		BaseURL: server.URL, Email: "u@example.com", APIKey: "top-secret", Query: `protocol="socks5"`,
+		PageSize: 10, MaxPages: 1, MaxResults: 10,
+	})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("redirect was not rejected: %v", err)
+	}
+	if followed.Load() != 0 {
+		t.Fatal("API key was forwarded through a redirect")
+	}
+}
+
+func TestFofaErrorsNeverContainCredentials(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"error":  true,
+			"errmsg": "key top-secret rejected for user@example.com",
+		})
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	_, _, err := f.search(context.Background(), fofaConfig{
+		BaseURL: server.URL, Email: "user@example.com", APIKey: "top-secret", Query: `protocol="socks5"`,
+		PageSize: 10, MaxPages: 1, MaxResults: 10,
+	})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "top-secret") || strings.Contains(err.Error(), "user@example.com") {
+		t.Fatalf("credential leaked: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Fatalf("redaction marker missing: %v", err)
+	}
+}

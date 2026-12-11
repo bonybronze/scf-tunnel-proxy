@@ -306,12 +306,12 @@ type runtimeLogs struct {
 	previous   io.Writer
 }
 
-func startRuntimeLogs(c agentConfig, p *provider) (*runtimeLogs, error) {
+func startRuntimeLogs(c agentConfig, a *agent) (*runtimeLogs, error) {
 	options := c.logOptions()
 	if !validLogConfig(options) {
 		return nil, fmt.Errorf("invalid log retention")
 	}
-	dir := filepath.Dir(c.Ledger)
+	dir := c.dataDir()
 	max := int64(options.MaxMB) * 1024 * 1024
 	operations, e := openRotatingFile(filepath.Join(dir, "service.log"), max, options.Backups)
 	if e != nil {
@@ -322,14 +322,14 @@ func startRuntimeLogs(c agentConfig, p *provider) (*runtimeLogs, error) {
 		operations.Close()
 		return nil, e
 	}
-	p.connections.restore(events.files())
+	a.connections.restore(events.files())
 	sink := newEventSink(events, options.Enabled)
-	p.connections.mu.Lock()
-	p.connections.sink = sink
-	p.connections.mu.Unlock()
+	a.connections.mu.Lock()
+	a.connections.sink = sink
+	a.connections.mu.Unlock()
 	logs := &runtimeLogs{operations: operations, events: sink, previous: log.Writer()}
-	p.logs = logs
-	log.SetOutput(redactingLogWriter{operations, p.connections})
+	a.logs = logs
+	log.SetOutput(redactingLogWriter{operations, a.connections})
 	return logs, nil
 }
 func (l *runtimeLogs) Close() {
@@ -351,15 +351,15 @@ func (l *runtimeLogs) configure(c logConfig) error {
 	l.events.enabled.Store(c.Enabled)
 	return nil
 }
-func (p *provider) loggingStatus() map[string]any {
-	options := p.config().logOptions()
-	out := map[string]any{"enabled": options.Enabled, "max_file_mb": options.MaxMB, "backups": options.Backups, "memory_history_limit": historyLimit, "ready": p.logs != nil}
-	if p.logs != nil {
-		out["events_written"] = p.logs.events.written.Load()
-		out["events_dropped"] = p.logs.events.dropped.Load()
-		out["event_write_errors"] = p.logs.events.writeErrors.Load()
-		out["operation_write_errors"] = p.logs.operations.errors.Load()
-		out["queue_capacity"] = cap(p.logs.events.queue)
+func (a *agent) loggingStatus() map[string]any {
+	options := a.config().logOptions()
+	out := map[string]any{"enabled": options.Enabled, "max_file_mb": options.MaxMB, "backups": options.Backups, "memory_history_limit": historyLimit, "ready": a.logs != nil}
+	if a.logs != nil {
+		out["events_written"] = a.logs.events.written.Load()
+		out["events_dropped"] = a.logs.events.dropped.Load()
+		out["event_write_errors"] = a.logs.events.writeErrors.Load()
+		out["operation_write_errors"] = a.logs.operations.errors.Load()
+		out["queue_capacity"] = cap(a.logs.events.queue)
 	}
 	return out
 }
@@ -431,6 +431,10 @@ func classifyConnection(e *connectionEvent) {
 		e.Diagnosis = ""
 		return
 	}
+	// Callers that know the exact upstream error classification keep it.
+	if e.ErrorCategory != "" {
+		return
+	}
 	s := e.Error
 	switch {
 	case containsAny(s, "private/local", "reserved target", "scoped/local IPv6"):
@@ -438,8 +442,8 @@ func classifyConnection(e *connectionEvent) {
 		e.Diagnosis = "非公网目标已在本地拒绝；198.18.x.x 通常为客户端 Fake-IP，需提交原始域名"
 	case containsAny(s, "target port 25 is not supported"):
 		e.ErrorCategory = "local_policy"
-		e.Diagnosis = "Cloudflare Workers TCP 出站不支持 25 端口，需改用其他 SMTP 出口"
-	case containsAny(s, "configured allow/deny", "invalid target", "requires host:port", "invalid proxy request", "SOCKS command unsupported"):
+		e.Diagnosis = "代理池不转发 25 端口，以避免公共代理被用于垃圾邮件"
+	case containsAny(s, "configured allow/deny", "invalid target", "requires host:port", "invalid proxy request", "SOCKS command unsupported", "target rejected"):
 		e.ErrorCategory = "local_policy"
 		e.Diagnosis = "目标范围、端口或请求格式被本地规则拒绝"
 	case e.Target == "" && e.Connected == nil && len(e.Attempts) == 0 && (s == "EOF" || strings.HasSuffix(s, ": EOF") || strings.HasSuffix(s, ": unexpected EOF")):
@@ -454,21 +458,15 @@ func classifyConnection(e *connectionEvent) {
 	case containsAny(s, "authentication failed", "Failed to authenticate", "no supported authentication"):
 		e.ErrorCategory = "authentication"
 		e.Diagnosis = "认证失败或认证握手未完成，请检查客户端设置"
-	case containsAny(s, "本月", "budget", "额度"):
-		e.ErrorCategory = "budget"
-		e.Diagnosis = "本地费用保护拒绝或停止转发"
-	case containsAny(s, "recently failed", "probe in progress", "maximum active", "daily request limit", "no eligible", "capacity reached"):
+	case containsAny(s, "recently failed", "probe in progress", "maximum active", "no eligible", "capacity reached"):
 		e.ErrorCategory = "local_limit"
-		e.Diagnosis = "本地退避、排队、额度或节点策略限制，并非新的云端连接失败"
-	case containsAny(s, "provider cannot reach target", "cannot reach target"):
-		e.ErrorCategory = "provider_target"
-		e.Diagnosis = "当前 Cloudflare 账号无法连接该目标；可能为平台限制、DNS 或该路径不可达，请查看节点尝试，不能据此判断账号整体故障"
-	case strings.HasPrefix(e.Target, "[") && strings.Contains(s, "network is unreachable") && strings.Contains(s, "target connection failed"):
-		e.ErrorCategory = "target_network"
-		e.Diagnosis = "云节点到此 IPv6 目标没有可用路由；入口节点网络设为 IPv4 不会将目标 IPv6 转成 IPv4"
-	case containsAny(s, "target connection failed"):
+		e.Diagnosis = "本地退避、排队或代理池可用性限制，并非单个目标故障"
+	case containsAny(s, "代理规则禁止", "目标主机不可达", "目标网络不可达", "目标连接被拒绝", "目标 TTL 过期", "proxy target connect", "target connection failed"):
 		e.ErrorCategory = "target_connect"
-		e.Diagnosis = "目标 DNS/TCP 建连失败；请核对目标服务与端口"
+		e.Diagnosis = "当前上游代理到目标的 DNS/TCP 建连失败；已按代理和目标分别退避，不能据此判断代理池整体故障"
+	case containsAny(s, "上游代理", "代理不是 SOCKS5", "要求用户名密码认证", "拒绝无认证", "握手", "CONNECT 响应"):
+		e.ErrorCategory = "upstream"
+		e.Diagnosis = "公共 SOCKS5 上游握手、认证或 CONNECT 失败；该代理只会影响新连接"
 	case containsAny(s, "idle timeout", "lifetime", "traffic limit"):
 		e.ErrorCategory = "connection_limit"
 		e.Diagnosis = "连接达到空闲、时长或流量保护限制"

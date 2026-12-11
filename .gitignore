@@ -1,4 +1,4 @@
-# Private configuration, credentials, endpoint inventory and usage ledger
+# Private configuration, credentials, FOFA keys and proxy pool state
 .env
 .env.*
 !.env.example
@@ -14,6 +14,10 @@
 *.ppx
 *.log
 *.jsonl
+pool.json
+settings.json
+settings.json.*
+pool.json.corrupt-*
 *.tar.gz
 *.zip
 # Build and tooling output
@@ -25,6 +29,5 @@ __pycache__/
 .venv/
 .DS_Store
 
-# Node tooling and local deployment state
-**/.wrangler/
+# Local tooling
 node_modules/

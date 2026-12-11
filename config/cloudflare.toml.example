@@ -1,8 +1,0 @@
-# Copy outside the repository and chmod 600 before filling credentials.
-[cloudflare]
-account_id = ""
-api_token = ""
-worker_name = "cloud-tunnel-proxy"
-
-# Optional: hostname already enabled and bound to this Worker.
-# custom_domain = "proxy.example.com"

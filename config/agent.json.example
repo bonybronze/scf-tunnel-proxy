@@ -1,30 +1,49 @@
 {
-  "http_addr": "0.0.0.0:10800",
   "socks_addr": "0.0.0.0:10801",
   "dashboard_addr": "127.0.0.1:8081",
   "user": "cloudproxy",
   "password": "CHANGE_ME_RANDOM_PROXY_PASSWORD",
-  "token": "CHANGE_ME_SHARED_NODE_TOKEN",
-  "nodes": [
-    {
-      "provider": "cloudflare",
-      "region": "cf-account-a",
-      "url": "wss://YOUR_WORKER_HOST/tunnel",
-      "quota_group": "cf-account-a"
-    }
-  ],
-  "ledger_path": "/var/lib/scf-tunnel-proxy/usage.json",
-  "monthly_limit_yuan": 8.0,
-  "max_connections": 32,
-  "routing_strategy": "quota_aware",
-  "cloudflare_daily_limit": 90000,
+  "max_connections": 64,
+  "upstream_network": "auto",
   "target_allow": [],
   "target_deny": [],
   "target_ports": [],
+  "pool": {
+    "state_path": "/var/lib/scf-tunnel-proxy/pool.json",
+    "max_size": 5000,
+    "min_healthy": 100,
+    "max_per_proxy": 4,
+    "selection": "weighted"
+  },
+  "fofa": {
+    "enabled": true,
+    "base_url": "https://fofa.info",
+    "email": "CHANGE_ME_FOFA_EMAIL",
+    "api_key": "CHANGE_ME_FOFA_API_KEY",
+    "query": "protocol=\"socks5\" && banner=\"Method:No Authentication\" && country=\"CN\"",
+    "page_size": 1000,
+    "max_pages": 5,
+    "max_results": 5000,
+    "interval_minutes": 360,
+    "min_refresh_minutes": 10,
+    "timeout_seconds": 20,
+    "max_age_days": 30
+  },
+  "health": {
+    "disabled": false,
+    "interval_seconds": 300,
+    "timeout_seconds": 8,
+    "concurrency": 32,
+    "canaries": ["www.cloudflare.com:443", "example.com:443"],
+    "failure_threshold": 3,
+    "cooldown_seconds": 600,
+    "max_backoff_seconds": 21600,
+    "evict_after_failures": 12,
+    "evict_after_hours": 168
+  },
   "logging": {
     "enabled": true,
     "max_file_mb": 5,
     "backups": 2
-  },
-  "node_network": "auto"
+  }
 }

@@ -1,40 +1,73 @@
 #!/usr/bin/env python3
-"""Create a private entry configuration. Does not deploy or contact cloud services."""
+"""Create a private entry configuration. Does not contact FOFA or any proxy."""
 import argparse
 import getpass
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
+
+DEFAULT_QUERY = 'protocol="socks5" && banner="Method:No Authentication"'
 
 
-def create_config(output, provider, endpoint, token, user, password, budget, quota_group="cloudflare"):
-    if provider != "cloudflare":
-        raise ValueError("本项目仅支持 Cloudflare Workers；请先用 deploy/cloudflare.py 部署节点")
-    parsed = urlsplit(endpoint)
-    if (parsed.scheme != "wss" or not parsed.hostname or parsed.username is not None
-            or parsed.query or parsed.fragment):
-        raise ValueError("节点地址必须是无账号、查询参数的 wss:// 地址")
-    if not token or len(token) > 256 or any(c in token for c in "\r\n\x00"):
-        raise ValueError("请填写节点部署时设置的令牌，最长 256 字节")
+def create_config(output, user, password, fofa_email="", fofa_api_key=""):
     if not user or ":" in user or any(c in user for c in "\r\n") or len(user.encode()) > 128:
         raise ValueError("账号不能为空，不能含冒号或换行")
     if not 8 <= len(password.encode()) <= 255:
         raise ValueError("代理密码需要 8–255 字节")
-    if not 0 < budget <= 100000:
-        raise ValueError("月预算需大于 0 且不超过 100000 元")
-    group = quota_group.strip() or "cloudflare"
-    if len(group) > 128 or any(c in group for c in "\r\n\x00"):
-        raise ValueError("配额组名最长 128 字节，且不能含控制字符")
-    node = {"provider": "cloudflare", "region": "cf-" + group, "url": endpoint,
-            "token": token, "quota_group": group}
-    config = {"http_addr": "0.0.0.0:10800", "socks_addr": "0.0.0.0:10801",
-              "dashboard_addr": "127.0.0.1:8081", "user": user, "password": password,
-              "nodes": [node], "ledger_path": "/var/lib/scf-tunnel-proxy/usage.json",
-              "monthly_limit_yuan": budget, "max_connections": 32,
-              "routing_strategy": "quota_aware",
-              "cloudflare_daily_limit": 90000, "node_network": "auto",
-              "logging": {"enabled": True, "max_file_mb": 5, "backups": 2}}
+    email = fofa_email.strip()
+    key = fofa_api_key.strip()
+    if bool(email) != bool(key):
+        raise ValueError("FOFA 邮箱和 API Key 必须同时填写，或都留空后在页面配置")
+    if email and (len(email) > 320 or any(c in email for c in "\r\n\x00")):
+        raise ValueError("FOFA 邮箱格式无效")
+    if key and (len(key) > 512 or any(c in key for c in " \t\r\n\x00")):
+        raise ValueError("FOFA API Key 格式无效")
+    config = {
+        "settings_path": "/var/lib/scf-tunnel-proxy/settings.json",
+        "socks_addr": "0.0.0.0:10801",
+        "dashboard_addr": "127.0.0.1:8081",
+        "user": user,
+        "password": password,
+        "max_connections": 64,
+        "upstream_network": "auto",
+        "target_allow": [],
+        "target_deny": [],
+        "target_ports": [],
+        "pool": {
+            "state_path": "/var/lib/scf-tunnel-proxy/pool.json",
+            "max_size": 5000,
+            "min_healthy": 100,
+            "max_per_proxy": 4,
+            "selection": "weighted",
+        },
+        "fofa": {
+            "enabled": bool(email and key),
+            "base_url": "https://fofa.info",
+            "email": email,
+            "api_key": key,
+            "query": DEFAULT_QUERY,
+            "page_size": 1000,
+            "max_pages": 5,
+            "max_results": 5000,
+            "interval_minutes": 360,
+            "min_refresh_minutes": 10,
+            "timeout_seconds": 20,
+            "max_age_days": 30,
+        },
+        "health": {
+            "disabled": False,
+            "interval_seconds": 300,
+            "timeout_seconds": 8,
+            "concurrency": 32,
+            "canaries": ["www.cloudflare.com:443", "example.com:443"],
+            "failure_threshold": 3,
+            "cooldown_seconds": 600,
+            "max_backoff_seconds": 21600,
+            "evict_after_failures": 12,
+            "evict_after_hours": 168,
+        },
+        "logging": {"enabled": True, "max_file_mb": 5, "backups": 2},
+    }
     # Refuse existing files, including symlinks. Never print secrets or overwrite a deployment.
     with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
         json.dump(config, file, ensure_ascii=False, indent=2)
@@ -45,20 +78,23 @@ def create_config(output, provider, endpoint, token, user, password, budget, quo
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("config/agent.json"))
+    parser.add_argument("--user", default="cloudproxy")
+    parser.add_argument("--email", default="", help="FOFA 账号邮箱；留空可稍后在页面配置")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("输出文件已存在，不会覆盖；请选择一个新文件")
-    print("cloudproxy 配置向导：请先用 deploy/cloudflare.py 部署 Cloudflare Worker 节点。此向导不创建云资源。")
-    endpoint = input("已部署 Worker 的 WSS 地址: ").strip()
-    token = getpass.getpass("节点令牌（不回显）: ")
-    user = input("代理账号 [cloudproxy]: ").strip() or "cloudproxy"
-    password = getpass.getpass("代理密码（至少 8 字节，不回显）: ")
+    print("cloudproxy 配置向导：只生成入口认证和代理池默认值，不创建云资源。")
+    password = getpass.getpass("代理及页面密码（至少 8 字节，不回显）: ")
     if password != getpass.getpass("再输入一次密码: "):
         parser.error("两次密码不一致")
-    group = input("Cloudflare 账号配额组 [cloudflare]: ").strip() or "cloudflare"
+    email = args.email.strip()
+    key = ""
+    if email:
+        key = getpass.getpass("FOFA API Key（不回显）: ")
+    else:
+        print("未填写 FOFA 凭据；启动后在“设置 → FOFA 抓取”填写并启用。")
     try:
-        budget = float(input("每月本地费用保护上限，单位元 [8]: ").strip() or "8")
-        create_config(args.output, "cloudflare", endpoint, token, user, password, budget, group)
+        create_config(args.output, args.user.strip(), password, email, key)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(f"已生成私有配置：{args.output}（权限 600）。可继续执行安装，或用 -check 检查。")

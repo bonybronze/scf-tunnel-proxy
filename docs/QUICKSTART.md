@@ -1,77 +1,99 @@
 # 部署 cloudproxy
 
-本指南面向已有 Cloudflare Worker 上游的 Linux systemd 服务器。HTTP/SOCKS5 端口只应对可信客户端开放；控制台默认仅本机可访问。Cloudflare 管理密钥留在部署工具中，入口只需要 Worker 地址和节点令牌。
+本指南面向带 systemd 的 Linux 服务器。入口只提供 `10801` 上的认证 SOCKS5；控制台默认仅本机可访问。上游来自 FOFA 官方 API 发现的无认证 SOCKS5 公共代理。
 
-## 1. 部署一个 Cloudflare Worker
+## 1. 构建入口
 
-按 [Cloudflare 部署](CLOUDFLARE.md) 创建 API Token、填写私有凭据并运行：
-
-```bash
-python3 deploy/cloudflare.py --credentials "$HOME/.config/cloudproxy/cloudflare.toml" --no-register
-```
-
-得到 `wss://…/tunnel` 和该节点实际使用的令牌，以及记录的 `quota_group`。多账号时对每个账号重复部署，使用不同的配额组。
-
-## 2. 构建入口
-
-需要 Go 版本以 `go.mod` 为准、Python 3.11+，并使用支持 systemd 的 Linux 服务器。
+需要 Go（版本以 `go.mod` 为准）和 Python 3.11+。
 
 ```bash
 git clone https://github.com/f0raway/cloudproxy.git
 cd cloudproxy
 bash ops/build.sh          # x86_64 / amd64
-# ARM64 服务器改用：bash ops/build.sh arm64
+# ARM64：bash ops/build.sh arm64
 ```
 
-可在另一台机器上交叉编译，再把二进制、`ops/` 和私有配置复制到服务器。下面的检查与安装命令必须在匹配架构的 Linux 上执行。
+可以在另一台机器交叉编译，再把二进制、`ops/` 和私有配置复制到服务器。检查与安装命令必须在匹配架构的 Linux 上执行。
 
-## 3. 交互生成私有配置
+## 2. 生成私有配置
 
 ```bash
 python3 ops/configure.py --output config/agent.json
 ```
 
-向导询问 Worker WSS 地址、节点令牌、代理账号密码、Cloudflare 账号配额组与月度本地保护金额。密码和令牌不回显，文件权限为 600；已有文件不会覆盖。此步骤不会联系 Cloudflare 或创建资源。
+向导询问代理/页面密码，并生成默认的池、健康检查和 FOFA 设置。FOFA 邮箱/API Key 可留到页面填写；也可以加 `--email you@example.com` 在向导中录入。密码不回显，文件权限 600，已有文件不会覆盖。
 
-同一 Cloudflare 账号的所有 Worker 使用同一 `quota_group`；不同账号使用不同组名。部署器生成的 `cloudflare-node.json` 已包含正确组名。
-
-## 4. 检查并安装
+## 3. 检查并安装
 
 ```bash
 ./dist/scf-tunnel-linux-amd64 -check -config config/agent.json
 sudo bash ops/install.sh dist/scf-tunnel-linux-amd64 config/agent.json
-```
-
-ARM64 替换二进制文件名。检查会同时读取已有页面配置覆盖值，验证实际生效的配置，不监听端口、不修改账本、不调用云端。
-
-安装后确认服务状态：
-
-```bash
 sudo systemctl status scf-tunnel-proxy --no-pager
 ```
 
-## 5. 登录与验收
+ARM64 替换二进制文件名。`-check` 不监听端口、不访问 FOFA、不连接任何代理，也不会修改池状态。
 
-通过 SSH 隧道打开面板：
+安装器会：
+
+- 创建 `scftunnel` 系统用户；
+- 安装到 `/opt/scf-tunnel-proxy`、`/etc/scf-tunnel-proxy`、`/var/lib/scf-tunnel-proxy`；
+- 启用 `scf-tunnel-proxy` 和每两分钟一次的本地检查；
+- 在升级前备份旧程序、服务文件和池状态目录；
+- 失败时恢复服务文件，但不会回滚池状态。
+
+## 4. 登录并配置 FOFA
 
 ```bash
 ssh -N -L 18081:127.0.0.1:8081 your-user@your-server
 ```
 
-浏览器访问 `http://127.0.0.1:18081`，使用向导设置的代理账号密码登录。在 **设置 → 账户与调度** 可以查看或重设独立的后台 API 管理 Key。
+浏览器打开 `http://127.0.0.1:18081`，用配置向导设置的账号密码登录。进入 **设置 → FOFA 抓取**：
 
-随后按 [README 的使用方法](../README.md#使用方法) 验证 HTTP、HTTPS CONNECT 和 SOCKS5，并测试一个不可达目标。只有实际观察到来源、目标、TCP 建连成功和双向流量，才算代理可用。
+1. 填写 FOFA 邮箱和 API Key。
+2. 确认查询语句，例如：
+   `protocol="socks5" && banner="Method:No Authentication" && country="CN"`
+3. 设置每页数量、最大页数、单次最大结果和抓取间隔。
+4. 勾选“启用自动定期抓取”，保存。
+5. 点击 **立即抓取**，等待池中出现节点。
+6. 点击 **立即健康检查** 或等待后台检查；只有验证通过的节点参与新连接。
 
-## 多账号与额度
+FOFA 凭据也可以放在环境变量 `FOFA_EMAIL` / `FOFA_API_KEY` 中，但不建议同时写入 Git 或 shell 历史。
 
-- 每个 Cloudflare 账号每天有独立的免费请求额度。
-- 本地默认每个配额组 `90,000` 次/UTC 日，失败尝试也计数。
-- `quota_aware` 优先使用剩余额度更多的账号；`round_robin` 在新连接间轮换。
-- 本入口的计数不包含直接访问 Worker 或其他入口的请求，不能当作账号真实剩余额度。
+## 5. 验收
+
+```bash
+read -r -p 'Proxy username: ' PROXY_USER
+read -r -s -p 'Proxy password: ' PROXY_PASSWORD
+printf '\n'
+curl --noproxy '' --proxy-user "$PROXY_USER:$PROXY_PASSWORD" \
+  -x socks5h://SERVER_IP:10801 https://example.com/
+unset PROXY_USER PROXY_PASSWORD
+```
+
+确认：
+
+- 认证成功并完成一次真实 HTTPS 请求；
+- 控制台的“已建立连接”和连接记录与实际一致；
+- `10800` 已无监听；
+- 一个不可达目标显示分类错误，其他目标仍可用；
+- FOFA 抓取状态显示最近成功及新增数量。
+
+默认只要求 2 个真实外部验证请求；扩大并发或批量测试需明确授权。
+
+## 6. 客户端
+
+- SOCKS5：`SERVER_IP:10801`，启用用户名/密码。
+- 域名解析：优先使用 `socks5h`（域名交给上游）；入口仍会做本地安全预检。
+- 内网目标：在客户端配置 Direct/VPN；公共代理无法访问你所在的内网。
 
 ## 限制
 
-- Cloudflare TCP 出站不能连接 Cloudflare IP、私网和 25 端口；入口会提前拒绝私网与 25 端口。
-- 同一 TCP 连接不会中途换出口；轮换只发生在新连接。
-- 不支持 UDP、QUIC、SYN 扫描或 ICMP；内网目标需要在客户端走 Direct/VPN。
-- 免费 Cloudflare 出口是 Cloudflare ASN，不提供住宅/ISP 高信誉 IP。
+- 公共代理不稳定，节点数量不等于任意目标可达。
+- 只支持 TCP CONNECT，不支持 UDP、BIND、QUIC。
+- 同一 TCP 连接固定一个上游；轮换只发生在新连接。
+- 单连接最长 2 小时、空闲 15 分钟；全局并发默认 64。
+- 健康检查使用公网 TLS 金丝雀；本机整体断网时不会把所有节点判死。
+
+## 现有部署
+
+如果服务器上已经有 `cloudproxypool` 服务或旧的 Cloudflare/云函数配置，请先阅读 [迁移说明](MIGRATION.md)，备份配置、`settings.json` 和 `pool.json` 后再切换。

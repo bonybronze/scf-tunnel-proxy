@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-// Special-use destinations must never start a billable cloud invocation.
+// Special-use destinations must never be used as proxy targets. Public SOCKS5
+// proxies cannot be trusted to enforce this, so the entry enforces it locally.
 var nonPublicPrefixes = func() []netip.Prefix {
 	values := []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "100::/64", "2001:db8::/32", "2001:2::/48", "2001:10::/28", "2001:20::/28"}
 	prefixes := make([]netip.Prefix, 0, len(values))
@@ -42,6 +43,7 @@ func publicTargetIP(ip net.IP) bool {
 	}
 	return true
 }
+
 func normalizeTarget(address string) (string, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -62,14 +64,50 @@ func normalizeTarget(address string) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(number)), nil
 }
 
-type targetState struct {
-	providerFailures                   map[string]int
-	providerFailedAt                   map[string]time.Time
-	providerRetry                      map[string]time.Time
-	failures                           int
-	retryUntil, healthyUntil, lastUsed time.Time
-	probe                              chan struct{}
+// rejectPrivateTarget checks literal addresses and, for host names, performs a
+// local lookup only to detect a host that resolves exclusively to private or
+// reserved space. The SOCKS5 upstream still receives the original host name so
+// DNS is normally resolved at the exit. A lookup failure is not fatal: the
+// upstream may have a resolver the entry does not have.
+func rejectPrivateTarget(ctx context.Context, address string, allowPrivate bool) error {
+	if allowPrivate {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !publicTargetIP(ip) {
+			return fmt.Errorf("private/local or reserved target %s cannot be reached through the public proxy pool", address)
+		}
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	for _, item := range ips {
+		if publicTargetIP(item.IP) {
+			return nil
+		}
+	}
+	return fmt.Errorf("private/local or reserved target %s resolves only to non-public addresses", address)
 }
+
+type targetState struct {
+	providerFailures map[string]int
+	providerFailedAt map[string]time.Time
+	providerRetry    map[string]time.Time
+	failures         int
+	retryUntil       time.Time
+	healthyUntil     time.Time
+	lastUsed         time.Time
+	probe            chan struct{}
+}
+
 type targetPolicy struct {
 	mu     sync.Mutex
 	states map[string]*targetState
@@ -85,7 +123,9 @@ type targetGateError struct{ message string }
 func (e *targetGateError) Error() string { return e.message }
 
 // Unknown/unhealthy targets get one initial probe. Successful sockets are never
-// shared: waiters open their own tunnels after the first probe succeeds.
+// shared: waiters open their own upstream connections after the first probe
+// succeeds. A target failure is scoped to the upstream proxy that reported it,
+// because another proxy may still reach the destination.
 func (t *targetPolicy) acquire(ctx context.Context, address string) (func(error), error) {
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
@@ -142,6 +182,7 @@ func (t *targetPolicy) acquire(ctx context.Context, address string) (func(error)
 		}
 	}
 }
+
 func (t *targetPolicy) complete(address string, s *targetState, probe chan struct{}, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -151,12 +192,17 @@ func (t *targetPolicy) complete(address string, s *targetState, probe chan struc
 	}
 	now := t.now()
 	s.lastUsed = now
-	var targetErr *targetDialError
-	if err == nil {
+	targetFailure := false
+	var dialErr *proxyDialError
+	if err != nil && errors.As(err, &dialErr) {
+		targetFailure = dialErr.Category == proxyCategoryTarget
+	}
+	switch {
+	case err == nil:
 		s.failures = 0
 		s.retryUntil = time.Time{}
 		s.healthyUntil = now.Add(5 * time.Minute)
-	} else if errors.As(err, &targetErr) {
+	case targetFailure:
 		s.healthyUntil = time.Time{}
 		s.failures++
 		delay := 30 * time.Second
@@ -167,12 +213,15 @@ func (t *targetPolicy) complete(address string, s *targetState, probe chan struc
 			delay = 10 * time.Minute
 		}
 		s.retryUntil = now.Add(delay)
+	default:
+		// Upstream/proxy failure says nothing about the destination.
 	}
 	if probe != nil && s.probe == probe {
 		s.probe = nil
 		close(probe)
 	}
 }
+
 func (t *targetPolicy) cooling() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -186,10 +235,7 @@ func (t *targetPolicy) cooling() int {
 	return n
 }
 
-func (t *targetPolicy) skipProvider(address, provider string) {
-	t.skipProviderFor(address, provider, 10*time.Minute)
-}
-func (t *targetPolicy) skipProviderFor(address, provider string, delay time.Duration) {
+func (t *targetPolicy) skipProvider(address, provider string, delay time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.states[address]
@@ -201,11 +247,16 @@ func (t *targetPolicy) skipProviderFor(address, provider string, delay time.Dura
 	}
 	s.providerRetry[provider] = t.now().Add(delay)
 }
+
 func (t *targetPolicy) providerBlocked(address, provider string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.states[address]
-	return s != nil && t.now().Before(s.providerRetry[provider])
+	if s == nil {
+		return false
+	}
+	retry, ok := s.providerRetry[provider]
+	return ok && t.now().Before(retry)
 }
 
 func (t *targetPolicy) providerFailed(address, provider string) {
@@ -237,6 +288,7 @@ func (t *targetPolicy) providerFailed(address, provider string) {
 	}
 	s.providerRetry[provider] = now.Add(delay)
 }
+
 func (t *targetPolicy) providerSucceeded(address, provider string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

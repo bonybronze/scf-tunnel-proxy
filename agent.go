@@ -3,16 +3,16 @@ package main
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/gorilla/websocket"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,821 +20,809 @@ import (
 	"time"
 )
 
-type targetDialError struct{ detail string }
+// The entry retries a new upstream only while the client is still waiting for a
+// SOCKS5 reply. Once a success reply is sent, the TCP stream stays on exactly
+// that upstream for its whole lifetime; application bytes are never replayed.
+const (
+	dialTimeout        = 15 * time.Second
+	queueWait          = 5 * time.Second
+	maxDialAttempts    = 3
+	maxSessionSeconds  = 7200
+	idleSessionSeconds = 900
+)
 
-func (e *targetDialError) Error() string { return "target connection failed: " + e.detail }
+type agent struct {
+	started      time.Time
+	configValue  atomic.Pointer[agentConfig]
+	settingsMu   sync.Mutex
+	csrf         string
+	rejectionLog *log.Logger
+	connections  *connectionLog
+	targets      *targetPolicy
+	pool         *proxyPool
+	fofa         *fofaClient
+	allowPrivate bool // tests only; never populated from configuration
 
-type nodeConfig struct {
-	// Memory and Timeout are historical deployment metadata. Provider, Rates,
-	// AccessCookie and AccessCookieFile remain parseable so an upgrade can
-	// reject or migrate an old configuration explicitly; they do not select a
-	// non-Cloudflare data path.
-	Memory           int        `json:"memory,omitempty"`
-	Timeout          int        `json:"timeout,omitempty"`
-	Provider         string     `json:"provider,omitempty"`
-	Disabled         bool       `json:"disabled,omitempty"`
-	Token            string     `json:"token,omitempty"`
-	AccessCookie     string     `json:"access_cookie,omitempty"`
-	AccessCookieFile string     `json:"access_cookie_file,omitempty"`
-	QuotaGroup       string     `json:"quota_group,omitempty"`
-	Rates            *costRates `json:"rates,omitempty"`
-	Region           string     `json:"region"`
-	URL              string     `json:"url"`
-}
-type agentConfig struct {
-	Logging      *logConfig `json:"logging,omitempty"`
-	NodeNetwork  string     `json:"node_network,omitempty"`
-	SettingsPath string     `json:"settings_path,omitempty"`
-	TargetAllow  []string   `json:"target_allow,omitempty"`
-	TargetDeny   []string   `json:"target_deny,omitempty"`
-	TargetPorts  []int      `json:"target_ports,omitempty"`
-	Strategy     string     `json:"routing_strategy,omitempty"`
-	// PaidDisabled is retained only for configuration compatibility. Cloudflare
-	// is the sole upstream and every node is zero-rated.
-	PaidDisabled    bool         `json:"paid_fallback_disabled,omitempty"`
-	CFDaily         *int         `json:"cloudflare_daily_limit,omitempty"`
-	HTTP            string       `json:"http_addr"`
-	SOCKS           string       `json:"socks_addr"`
-	BillingCache    string       `json:"billing_cache_path,omitempty"`
-	Dashboard       string       `json:"dashboard_addr"`
-	User            string       `json:"user"`
-	Password        string       `json:"password"`
-	Token           string       `json:"token"`
-	ManagementToken string       `json:"management_token,omitempty"`
-	Nodes           []nodeConfig `json:"nodes"`
-	Ledger          string       `json:"ledger_path"`
-	Budget          float64      `json:"monthly_limit_yuan"`
-	MaxConnections  int          `json:"max_connections"`
-}
-type nodeState struct {
-	nodeConfig
-	Failures       int
-	RetryAfter     time.Time
-	Opens          uint64
-	LastError      string
-	TargetFailures uint64
-	LastSuccess    time.Time
-	LastFailure    time.Time
-}
-type provider struct {
-	started              time.Time
-	logs                 *runtimeLogs
-	configValue          atomic.Pointer[agentConfig]
-	settingsMu           sync.Mutex
-	csrf                 string
-	daily                *dailyQuota
-	rejectionLog         *log.Logger
-	connections          *connectionLog
-	targets              *targetPolicy
-	cachedTargetFailures atomic.Uint64
-	allowPrivate         bool // Only enabled by local tests; never populated from configuration.
-	lifeMu               sync.Mutex
-	stopping             bool
-	opening              sync.WaitGroup
-	live                 map[*wsStream]struct{}
-	stopCtx              context.Context
-	cancel               context.CancelFunc
-	mu                   sync.Mutex
-	nodes                []*nodeState
-	index                int
-	token                string
-	meter                *meter
-	slots                chan struct{}
+	lifeMu   sync.Mutex
+	stopping bool
+	opening  sync.WaitGroup
+	live     map[net.Conn]struct{}
+	slots    chan struct{}
+	stopCtx  context.Context
+	cancel   context.CancelFunc
+
 	active               atomic.Int64
 	success              atomic.Uint64
 	failed               atomic.Uint64
 	rejectedPrivate      atomic.Uint64
 	rejectedLimit        atomic.Uint64
-	rejectedBudget       atomic.Uint64
-	noNodes              atomic.Uint64
+	noUpstream           atomic.Uint64
+	cachedTargetFailures atomic.Uint64
+
+	logs *runtimeLogs
 }
 
-func newProvider(c agentConfig) (*provider, error) {
-	if c.Nodes == nil {
-		return nil, fmt.Errorf("missing tunnel nodes")
-	}
-	if err := validateNodeTokens(c); err != nil {
+func newAgent(c agentConfig) (*agent, error) {
+	pool, err := openProxyPool(c.poolPath(), c.Pool, time.Duration(c.staleAfter())*time.Second)
+	if err != nil {
 		return nil, err
 	}
-	m, e := openMeter(c.Ledger, c.Budget)
-	if e != nil {
-		return nil, e
-	}
-	stopCtx, cancel := context.WithCancel(context.Background())
 	limit := c.MaxConnections
 	if limit == 0 {
-		limit = 32
+		limit = 64
 	}
 	if limit < 1 || limit > 64 {
-		cancel()
 		return nil, fmt.Errorf("max_connections must be between 1 and 64")
 	}
-	quota, quotaErr := openDailyQuota(quotaPath(c))
-	if quotaErr != nil {
-		cancel()
-		return nil, quotaErr
+	stopCtx, cancel := context.WithCancel(context.Background())
+	a := &agent{
+		started:      time.Now(),
+		csrf:         newCSRF(),
+		rejectionLog: log.New(os.Stderr, "proxy_reject ", log.LstdFlags),
+		connections:  newConnectionLog(c),
+		targets:      newTargetPolicy(),
+		pool:         pool,
+		fofa:         newFofaClient(),
+		live:         make(map[net.Conn]struct{}),
+		slots:        make(chan struct{}, limit),
+		stopCtx:      stopCtx,
+		cancel:       cancel,
 	}
-	if c.Strategy == "" || c.Strategy == "free_first" {
-		c.Strategy = "quota_aware"
-	}
-	p := &provider{started: time.Now(), daily: quota, csrf: newCSRF(), rejectionLog: log.New(&limitedSOCKSLog{}, "proxy_reject ", log.LstdFlags), connections: newConnectionLog(c), token: c.Token, meter: m, slots: make(chan struct{}, limit), live: make(map[*wsStream]struct{}), targets: newTargetPolicy(), stopCtx: stopCtx, cancel: cancel}
-	p.configValue.Store(&c)
-	for _, n := range c.Nodes {
-		if !n.knownProvider() {
-			cancel()
-			return nil, fmt.Errorf("unknown node provider")
-		}
-		p.nodes = append(p.nodes, &nodeState{nodeConfig: n})
-	}
-	return p, nil
-}
-func (p *provider) next(exclude map[*nodeState]bool) *nodeState { return p.nextFor(exclude, "") }
-
-// nextFor selects a Cloudflare Worker while respecting account-level quota.
-// quota_aware prefers the account with the most remaining local headroom and
-// uses round-robin order to break ties; round_robin ignores remaining headroom.
-func (p *provider) nextFor(exclude map[*nodeState]bool, address string) *nodeState {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	cfg := p.config()
-	now := time.Now()
-	eligible := func(n *nodeState) bool {
-		return !n.Disabled &&
-			!exclude[n] &&
-			!now.Before(n.RetryAfter) &&
-			!p.targets.providerBlocked(address, n.failureScope()) &&
-			p.daily.available(n.quotaGroup(), cfg.dailyLimit())
-	}
-	if cfg.Strategy == "round_robin" {
-		for i := 0; i < len(p.nodes); i++ {
-			index := (p.index + i) % len(p.nodes)
-			if !eligible(p.nodes[index]) {
-				continue
-			}
-			p.index = (index + 1) % len(p.nodes)
-			return p.nodes[index]
-		}
-		return nil
-	}
-	best, bestRemaining := -1, -1
-	for i := 0; i < len(p.nodes); i++ {
-		index := (p.index + i) % len(p.nodes)
-		n := p.nodes[index]
-		if !eligible(n) {
-			continue
-		}
-		remaining := p.daily.remaining(n.quotaGroup(), cfg.dailyLimit())
-		if remaining > bestRemaining {
-			best, bestRemaining = index, remaining
-			if remaining == cfg.dailyLimit() {
-				break
-			}
-		}
-	}
-	if best < 0 {
-		return nil
-	}
-	p.index = (best + 1) % len(p.nodes)
-	return p.nodes[best]
+	a.configValue.Store(&c)
+	return a, nil
 }
 
-// Report the same exclusions used by nextFor without exposing endpoint URLs.
-func (p *provider) noEligibleReason(address string) string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	counts := make([]int, 4)
-	cfg := p.config()
-	for _, n := range p.nodes {
-		switch {
-		case n.Disabled:
-			counts[0]++
-		case p.targets.providerBlocked(address, n.failureScope()):
-			counts[1]++
-		case time.Now().Before(n.RetryAfter):
-			counts[2]++
-		case !p.daily.available(n.quotaGroup(), cfg.dailyLimit()):
-			counts[3]++
+func (a *agent) config() agentConfig { return *a.configValue.Load() }
+
+func (a *agent) applyConfig(next agentConfig) error {
+	next = withDefaults(next)
+	a.pool.configure(next.Pool, time.Duration(next.staleAfter())*time.Second)
+	a.connections.addSecrets(next)
+	if a.logs != nil && next.Logging != nil {
+		if err := a.logs.configure(*next.Logging); err != nil {
+			return err
 		}
 	}
-	labels := []string{"已停用节点", "对此目标退避的 Cloudflare 账号", "故障冷却节点", "今日额度已用尽的 Cloudflare 账号"}
-	var reasons []string
-	for i, count := range counts {
-		if count > 0 {
-			reasons = append(reasons, fmt.Sprintf("%s %d 个", labels[i], count))
-		}
-	}
-	if len(reasons) == 0 {
-		return "当前节点选择状态已变化，请重试并查看节点状态"
-	}
-	return strings.Join(reasons, "；")
+	a.configValue.Store(&next)
+	return nil
 }
 
-func (p *provider) mark(n *nodeState, ok bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if ok {
-		n.Failures = 0
-		n.RetryAfter = time.Time{}
-		n.Opens++
-		n.LastSuccess = time.Now()
-		n.LastError = ""
-	} else {
-		n.Failures++
-		n.LastFailure = time.Now()
-		if n.Failures >= 3 {
-			n.RetryAfter = time.Now().Add(30 * time.Second)
-		}
+func (a *agent) shutdown() {
+	a.lifeMu.Lock()
+	if a.stopping {
+		a.lifeMu.Unlock()
+		return
 	}
+	a.stopping = true
+	a.cancel()
+	connections := make([]net.Conn, 0, len(a.live))
+	for conn := range a.live {
+		connections = append(connections, conn)
+	}
+	a.lifeMu.Unlock()
+	for _, conn := range connections {
+		conn.Close()
+	}
+	a.opening.Wait()
+	a.connections.finishActive(fmt.Errorf("proxy shutting down"))
+	if err := a.pool.save(); err != nil {
+		log.Printf("proxy_pool_save_failed error=%q", err)
+	}
+	log.Printf("proxy_shutdown active=%d", a.active.Load())
 }
-func (p *provider) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	r := recordFrom(ctx)
-	r.target(address, "queued")
-	conn, err := p.dialTunnel(ctx, network, address)
+
+func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	record := recordFrom(ctx)
+	if record != nil {
+		record.target(address, "queued")
+	}
+	cfg := a.config()
+	target, err := normalizeTarget(address)
 	if err != nil {
-		r.finish(err)
-	}
-	return conn, err
-}
-func (p *provider) dialTunnel(ctx context.Context, network, address string) (connection net.Conn, result error) {
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var normalizeErr error
-	address, normalizeErr = normalizeTarget(address)
-	if normalizeErr != nil {
-		return nil, normalizeErr
-	}
-	record := recordFrom(ctx)
-	if !targetAllowed(p.config(), address) {
+	if !targetAllowed(cfg, target) {
 		return nil, fmt.Errorf("target rejected by configured allow/deny/port scope")
 	}
-	host, port, splitErr := net.SplitHostPort(address)
-	if splitErr != nil {
-		return nil, splitErr
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, err
 	}
-	if !p.allowPrivate && port == "25" {
-		p.rejectedPrivate.Add(1)
-		return nil, fmt.Errorf("target port 25 is not supported by Cloudflare Workers")
+	if port == "25" {
+		a.rejectedPrivate.Add(1)
+		return nil, fmt.Errorf("target port 25 is not supported by this proxy pool")
 	}
-	if ip := net.ParseIP(host); !p.allowPrivate && ip != nil && !publicTargetIP(ip) {
-		p.rejectedPrivate.Add(1)
-		return nil, fmt.Errorf("private/local or reserved target %s cannot be reached through Cloudflare; fake-IP targets require proxy-side DNS, LAN targets require Direct in Proxifier", address)
+	if !a.allowPrivate {
+		if ip := net.ParseIP(host); ip != nil && !publicTargetIP(ip) {
+			a.rejectedPrivate.Add(1)
+			return nil, fmt.Errorf("private/local or reserved target %s cannot be reached through the public proxy pool", target)
+		}
+		if err := rejectPrivateTarget(ctx, target, false); err != nil {
+			a.rejectedPrivate.Add(1)
+			return nil, err
+		}
 	}
 
-	p.lifeMu.Lock()
-	if p.stopping {
-		p.lifeMu.Unlock()
+	a.lifeMu.Lock()
+	if a.stopping {
+		a.lifeMu.Unlock()
 		return nil, fmt.Errorf("proxy is stopping")
 	}
-	p.opening.Add(1)
-	p.lifeMu.Unlock()
-	defer p.opening.Done()
-	ctx, cancel := context.WithCancel(ctx)
-	stopCancel := context.AfterFunc(p.stopCtx, cancel)
-	defer func() { stopCancel(); cancel() }()
+	a.opening.Add(1)
+	a.lifeMu.Unlock()
+	defer a.opening.Done()
 
-	releaseProbe, gateErr := p.targets.acquire(ctx, address)
+	queueTimer := time.NewTimer(queueWait)
+	defer queueTimer.Stop()
+	select {
+	case a.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-a.stopCtx.Done():
+		return nil, fmt.Errorf("proxy is stopping")
+	case <-queueTimer.C:
+		a.rejectedLimit.Add(1)
+		a.rejectionLog.Printf("connection_reject reason=connection_limit active=%d target=%q", a.active.Load(), target)
+		return nil, fmt.Errorf("maximum active connections reached")
+	}
+	slotHeld := true
+	defer func() {
+		if slotHeld {
+			<-a.slots
+		}
+	}()
+
+	releaseProbe, gateErr := a.targets.acquire(ctx, target)
 	if gateErr != nil {
 		var gated *targetGateError
 		if errors.As(gateErr, &gated) {
-			p.cachedTargetFailures.Add(1)
+			a.cachedTargetFailures.Add(1)
 		}
 		return nil, gateErr
 	}
-	defer func() { releaseProbe(result) }()
+	probeResult := gateErr
+	defer func() { releaseProbe(probeResult) }()
 
-	queueTimer := time.NewTimer(5 * time.Second)
-	defer queueTimer.Stop()
-	select {
-	case p.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-queueTimer.C:
-		p.rejectedLimit.Add(1)
-		p.rejectionLog.Printf("tunnel_reject reason=connection_limit active=%d target=%q", p.active.Load(), address)
-		return nil, fmt.Errorf("maximum active connections reached")
-	}
-	release := true
-	defer func() {
-		if release {
-			<-p.slots
-		}
-	}()
-	tried := map[*nodeState]bool{}
+	tried := make(map[string]bool)
 	var last error
-	for i := 0; i < 2; i++ {
-		n := p.nextFor(tried, address)
-		if n == nil {
+	for attempt := 0; attempt < maxDialAttempts; attempt++ {
+		selected := a.pool.selectProxy(tried, time.Now())
+		if selected == nil {
 			break
 		}
-		tried[n] = true
-		if e := p.daily.reserve(n.quotaGroup(), p.config().dailyLimit()); e != nil {
-			if errors.Is(e, errQuotaExhausted) {
-				// Another connection may have consumed the last slot after
-				// selection. Retire this account for the attempt and try a
-				// different quota group instead of failing the whole request.
-				p.mu.Lock()
-				for _, candidate := range p.nodes {
-					if candidate.quotaGroup() == n.quotaGroup() {
-						tried[candidate] = true
-					}
-				}
-				p.mu.Unlock()
-				last = e
-				continue
-			}
-			return nil, e
-		}
-		charge, e := p.meter.beginWithRates(n.rates())
-		if e != nil {
-			p.rejectedBudget.Add(1)
-			p.rejectionLog.Printf("tunnel_reject reason=budget target=%q", address)
-			last = e
-			p.mu.Lock()
-			for _, candidate := range p.nodes {
-				if !p.meter.canBegin(candidate.rates()) {
-					tried[candidate] = true
-				}
-			}
-			p.mu.Unlock()
+		tried[selected.ID] = true
+		if a.targets.providerBlocked(target, selected.ID) {
+			a.pool.release(selected.ID)
 			continue
 		}
-		record.attempt(n.Region)
-		finish := charge.finish
+		if record != nil {
+			record.attempt(selected.ID)
+		}
 		start := time.Now()
-		nodeToken := n.Token
-		if nodeToken == "" {
-			nodeToken = p.token
-		}
-		var response *http.Response
-		var stream *wsStream
-		headers := http.Header{"X-Tunnel-Token": []string{nodeToken}, "X-Tunnel-Target": []string{address}, "X-Tunnel-Protocol": []string{"2"}}
-		dialer := websocket.Dialer{HandshakeTimeout: 25 * time.Second, ReadBufferSize: chunkSize, WriteBufferSize: chunkSize, Proxy: nil, NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			switch p.config().NodeNetwork {
-			case "ipv4":
-				network = "tcp4"
-			case "ipv6":
-				network = "tcp6"
+		conn, dialErr := dialUpstreamProxy(ctx, cfg.UpstreamNetwork, selected.Host, selected.Port, target, dialTimeout)
+		if dialErr != nil {
+			a.failed.Add(1)
+			a.pool.release(selected.ID)
+			category := proxyCategoryProtocol
+			var proxyErr *proxyDialError
+			if errors.As(dialErr, &proxyErr) {
+				category = proxyErr.Category
 			}
-			return (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, address)
-		}}
-		var ws *websocket.Conn
-		ws, response, e = dialer.DialContext(ctx, n.URL, headers)
-		if e == nil {
-			ws.SetReadLimit(2048)
-			ws.SetReadDeadline(time.Now().Add(15 * time.Second))
-			var ack dialAck
-			stopAck := context.AfterFunc(ctx, func() { ws.Close() })
-			e = ws.ReadJSON(&ack)
-			stopAck()
-			ws.SetReadDeadline(time.Time{})
-			if e == nil && !ack.OK {
-				if ack.Error == "unsupported" {
-					e = &providerTargetError{detail: ack.Detail}
-				} else if ack.Error == "target" {
-					e = &targetDialError{detail: ack.Detail}
-				} else {
-					e = fmt.Errorf("invalid tunnel connection acknowledgement")
-				}
+			summary := a.connections.clean(dialErr.Error())
+			if record != nil {
+				record.attemptError(fmt.Errorf("%s", summary))
 			}
-			if e != nil {
-				ws.Close()
-			} else {
-				stream = newStream(ws)
+			if category == proxyCategoryTarget {
+				// The upstream itself is usable; only this destination failed.
+				a.targets.providerFailed(target, selected.ID)
+				last = dialErr
+				probeResult = dialErr
+				continue
 			}
-		}
-		if e != nil {
-			status := 0
-			detail := ""
-			var targetErr *targetDialError
-			targetFailure := errors.As(e, &targetErr)
-			var capabilityErr *providerTargetError
-			unsupported := errors.As(e, &capabilityErr)
-			if targetFailure {
-				detail = targetErr.detail
-			}
-			if response != nil {
-				status = response.StatusCode
-				if response.Body != nil && status != http.StatusSwitchingProtocols {
-					raw, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-					detail = strings.TrimSpace(string(raw))
-					response.Body.Close()
-				}
-				targetFailure = targetFailure || status == 502 && (strings.Contains(detail, "Target connection failed") || response.Header.Get("X-Tunnel-Error") == "target")
-			}
-			if err := finish(time.Since(start), 0); err != nil {
-				log.Printf("budget ledger: %v", err)
-			}
-			summary := p.connections.clean(fmt.Sprintf("status=%d error=%v detail=%s", status, e, detail))
-			record.attemptError(fmt.Errorf("%s", summary))
-			p.mu.Lock()
-			n.LastError = summary
-			if targetFailure {
-				n.TargetFailures++
-				n.Failures = 0
-				n.RetryAfter = time.Time{}
-			}
-			p.mu.Unlock()
-			log.Printf("tunnel_open_failed region=%s target=%q status=%d target_failure=%t duration=%s error=%q detail=%q", n.Region, address, status, targetFailure, time.Since(start).Round(time.Millisecond), e.Error(), detail)
-			if !targetFailure && !unsupported && ctx.Err() == nil {
-				p.mark(n, false)
-			}
-			if targetFailure {
-				last = fmt.Errorf("%s: %w", n.Region, &targetDialError{detail: detail})
-			} else {
-				last = fmt.Errorf("%s: HTTP %d: %w", n.Region, status, e)
-			}
-			p.failed.Add(1)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if n.isFree() && targetFailure {
-				p.targets.providerFailed(address, n.failureScope())
-			}
-			if unsupported {
-				p.targets.skipProvider(address, n.failureScope())
-				p.mu.Lock()
-				for _, candidate := range p.nodes {
-					if candidate.failureScope() == n.failureScope() {
-						tried[candidate] = true
-					}
-				}
-				p.mu.Unlock()
-			}
-			// The cloud node is healthy but the destination failed. Do not pay for a
-			// second regional attempt; subsequent probes recover via exponential backoff.
-			if targetFailure {
-				if n.isFree() {
-					p.mu.Lock()
-					for _, candidate := range p.nodes {
-						if candidate.failureScope() == n.failureScope() {
-							tried[candidate] = true
-						}
-					}
-					p.mu.Unlock()
-					continue
-				}
-				break
-			}
+			a.pool.recordFailure(selected.ID, category, summary, time.Now(),
+				time.Duration(cfg.Health.CooldownSeconds)*time.Second,
+				time.Duration(cfg.Health.MaxBackoffSeconds)*time.Second,
+				cfg.Health.FailureThreshold)
+			a.targets.skipProvider(target, selected.ID, 30*time.Second)
+			log.Printf("upstream_failed proxy=%s target=%q category=%s duration=%s error=%q",
+				selected.ID, target, category, time.Since(start).Round(time.Millisecond), summary)
+			last = dialErr
+			probeResult = dialErr
 			continue
 		}
-		p.lifeMu.Lock()
-		if p.stopping {
-			p.lifeMu.Unlock()
-			stream.Close()
-			finish(time.Since(start), 0)
+		now := time.Now()
+		next := now.Add(time.Duration(cfg.Health.IntervalSeconds) * time.Second)
+		a.pool.recordClientSuccess(selected.ID, time.Since(start), next, now)
+		a.targets.providerSucceeded(target, selected.ID)
+		a.success.Add(1)
+		a.active.Add(1)
+		if record != nil {
+			record.connected(selected.ID)
+		}
+		tracked := &trackedConn{Conn: conn, onClose: func() {
+			a.pool.release(selected.ID)
+			a.active.Add(-1)
+			<-a.slots
+		}}
+		a.lifeMu.Lock()
+		if a.stopping {
+			a.lifeMu.Unlock()
+			slotHeld = false
+			tracked.Close()
 			return nil, fmt.Errorf("proxy is stopping")
 		}
-		stream.region = n.Region
-		stream.writeInterval = 0
-		var activated atomic.Bool
-		activate := func() {
-			if stream.closing.Load() || !activated.CompareAndSwap(false, true) {
-				return
-			}
-			p.targets.providerSucceeded(address, n.failureScope())
-			p.mark(n, true)
-			p.success.Add(1)
-			p.active.Add(1)
-			record.connected(n.Region)
-		}
-		if record != nil && record.event.Protocol != "HTTP" {
-			stream.onTraffic = record.traffic
-		}
-		stream.onProgress = func(n int64) error { return charge.progress(time.Since(start), n) }
-		stop := make(chan struct{})
-		stream.onClose = func() {
-			if record != nil && record.event.Protocol == "CONNECT" {
-				record.finish(stream.failure())
-			}
-			if record != nil && record.event.Protocol == "SOCKS5" && stream.failure() != nil {
-				record.update(func(e *connectionEvent) { e.Error = p.connections.clean(stream.failure().Error()) })
-			}
-			p.lifeMu.Lock()
-			delete(p.live, stream)
-			p.lifeMu.Unlock()
-			close(stop)
-			<-p.slots
-			if activated.Load() {
-				p.active.Add(-1)
-			}
-			if err := finish(time.Since(start), stream.transferred.Load()); err != nil {
-				log.Printf("budget ledger: %v", err)
-			}
-		}
-		activate()
-		p.live[stream] = struct{}{}
-		p.lifeMu.Unlock()
-		release = false
-		go func() {
-			timer := time.NewTimer(maxTunnelSeconds * time.Second)
-			defer timer.Stop()
-			tick := time.NewTicker(5 * time.Second)
-			defer tick.Stop()
-			for {
-				select {
-				case <-stop:
-					return
-				case <-timer.C:
-					stream.setFailure(fmt.Errorf("maximum connection lifetime reached"))
-					stream.Close()
-					return
-				case <-tick.C:
-					if err := charge.progress(time.Since(start), stream.transferred.Load()); err != nil {
-						stream.setFailure(err)
-						log.Printf("tunnel_closed reason=budget region=%s target=%q error=%q", n.Region, address, err)
-						stream.Close()
-						return
-					}
-					if time.Since(time.Unix(0, stream.lastActivity.Load())) > idleSeconds*time.Second {
-						stream.setFailure(fmt.Errorf("connection idle timeout"))
-						stream.Close()
-						return
-					}
-				}
-			}
-		}()
-		return stream, nil
+		a.live[tracked] = struct{}{}
+		a.lifeMu.Unlock()
+		slotHeld = false
+		return &liveConn{trackedConn: tracked, agent: a, id: selected.ID}, nil
 	}
 	if last == nil {
-		p.noNodes.Add(1)
-		p.rejectionLog.Printf("tunnel_reject reason=no_healthy_nodes target=%q", address)
-		last = fmt.Errorf("no eligible tunnel nodes: %s", p.noEligibleReason(address))
+		a.noUpstream.Add(1)
+		a.rejectionLog.Printf("connection_reject reason=no_healthy_upstream target=%q", target)
+		last = fmt.Errorf("no eligible upstream proxies: %s", a.pool.noEligibleReason())
 	}
+	probeResult = last
 	return nil, last
 }
-func (p *provider) shutdown() {
-	p.lifeMu.Lock()
-	p.stopping = true
-	p.cancel()
-	connections := make([]*wsStream, 0, len(p.live))
-	for s := range p.live {
-		connections = append(connections, s)
-	}
-	p.lifeMu.Unlock()
-	for _, s := range connections {
-		s.setFailure(fmt.Errorf("proxy shutting down"))
-		s.Close()
-	}
-	p.opening.Wait()
-	p.connections.finishActive(fmt.Errorf("proxy shutting down"))
-	log.Printf("proxy_shutdown active=%d ledger_settled=true", p.active.Load())
-}
 
-func (p *provider) stats() map[string]any {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	nodes := []map[string]any{}
-	eligible, enabled, freeCount, paidCount := 0, 0, 0, 0
-	cfg := p.config()
-	for _, n := range p.nodes {
-		status := "Unverified"
-		if !n.LastSuccess.IsZero() {
-			status = "Healthy"
-		}
-		if n.Failures > 0 {
-			status = "Degraded"
-		}
-		switch {
-		case n.Disabled:
-			status = "Disabled"
-		case time.Now().Before(n.RetryAfter):
-			status = "Cooling"
-		case !p.daily.available(n.quotaGroup(), cfg.dailyLimit()):
-			status = "Quota"
-		case !p.meter.canBegin(n.rates()):
-			status = "Budget"
-		default:
-			eligible++
-		}
-		if !n.Disabled {
-			enabled++
-			if n.isFree() {
-				freeCount++
-			} else {
-				paidCount++
-			}
-		}
-		var successAt, failureAt, retryAt any
-		if !n.LastSuccess.IsZero() {
-			successAt = n.LastSuccess
-		}
-		if !n.LastFailure.IsZero() {
-			failureAt = n.LastFailure
-		}
-		if time.Now().Before(n.RetryAfter) {
-			retryAt = n.RetryAfter
-		}
-		nodes = append(nodes, map[string]any{"region": n.Region, "provider": n.provider(), "quota_group": n.quotaGroup(), "free": n.isFree(), "disabled": n.Disabled, "status": status, "failure_count": n.Failures, "connections": n.Opens, "target_failures": n.TargetFailures, "last_error": n.LastError, "last_success_at": successAt, "last_failure_at": failureAt, "retry_at": retryAt})
-	}
-	readiness := "ready"
-	if eligible == 0 {
-		readiness = "blocked"
-	} else if eligible < enabled {
-		readiness = "degraded"
-	}
-
-	return map[string]any{"version": buildVersion(), "started_at": p.started, "uptime_seconds": int64(time.Since(p.started).Seconds()), "readiness": readiness, "eligible_nodes": eligible, "enabled_nodes": enabled, "free_nodes": freeCount, "paid_nodes": paidCount, "mode": "tcp-tunnel-no-mitm", "nodes": nodes, "active": p.active.Load(), "opening_or_active": len(p.slots), "max_connections": cap(p.slots), "success": p.success.Load(), "failed": p.failed.Load(), "rejected_limit": p.rejectedLimit.Load(), "rejected_private": p.rejectedPrivate.Load(), "cached_target_failures": p.cachedTargetFailures.Load(), "cooling_targets": p.targets.cooling(), "target_retry_policy": "single-probe; target failure backoff 30s to 10m; node failure retries up to 2 regions", "rejected_budget": p.rejectedBudget.Load(), "rejected_no_nodes": p.noNodes.Load(), "logging": p.loggingStatus(), "node_network": p.config().NodeNetwork, "cost_estimate": p.meter.snapshot(), "cost_breakdown": p.meter.breakdown(), "monthly_limit_yuan": p.config().Budget, "cloudflare_daily_limit": p.config().dailyLimit(), "provider_daily_usage": p.daily.snapshot(), "routing_strategy": p.config().Strategy, "max_connection_seconds": maxTunnelSeconds, "max_connection_bytes": maxTunnelBytes}
-}
-func authOK(r *http.Request, c agentConfig) bool {
-	parts := strings.SplitN(r.Header.Get("Proxy-Authorization"), " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Basic") {
-		return false
-	}
-	v, e := base64.StdEncoding.DecodeString(parts[1])
-	return e == nil && subtle.ConstantTimeCompare(v, []byte(c.User+":"+c.Password)) == 1
-}
-func stripHop(h http.Header) {
-	for _, v := range h.Values("Connection") {
-		for _, k := range strings.Split(v, ",") {
-			h.Del(strings.TrimSpace(k))
-		}
-	}
-	for _, k := range []string{"Proxy-Authorization", "Proxy-Authenticate", "Proxy-Connection", "Connection", "Keep-Alive", "TE", "Trailer", "Transfer-Encoding", "Upgrade"} {
-		h.Del(k)
-	}
-}
-func httpProxy(c agentConfig, p *provider) http.Handler {
-	transport := &http.Transport{DialContext: p.dial, DisableCompression: true, MaxIdleConns: 16, MaxIdleConnsPerHost: 2, IdleConnTimeout: 20 * time.Second, ResponseHeaderTimeout: 45 * time.Second}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c := p.config()
-		protocol := "HTTP"
-		if r.Method == "CONNECT" {
-			protocol = "CONNECT"
-		}
-		record := p.connections.begin(r.RemoteAddr, protocol)
-		if record == nil {
-			http.Error(w, "Too many pending connections", 503)
-			return
-		}
-		// Store only host:port, never URL paths, queries or credentials.
-		target := r.URL.Hostname()
-		port := r.URL.Port()
-		if port == "" {
-			port = "80"
-		}
-		if r.Method == "CONNECT" {
-			target = r.Host
-		} else if target != "" {
-			target = net.JoinHostPort(target, port)
-		}
-		record.target(target, "negotiating")
-		var result error
-		defer func() { record.finish(result) }()
-		if !authOK(r, c) {
-			result = fmt.Errorf("proxy authentication failed")
-			w.Header().Set("Proxy-Authenticate", `Basic realm="CloudTunnel"`)
-			http.Error(w, "Proxy authentication required", 407)
-			return
-		}
-		if r.Method == "CONNECT" {
-			address := r.Host
-			if _, _, e := net.SplitHostPort(address); e != nil {
-				result = fmt.Errorf("CONNECT requires host:port")
-				http.Error(w, "CONNECT requires host:port", 400)
-				return
-			}
-			remote, e := p.dial(context.WithValue(r.Context(), connectionContextKey{}, record), "tcp", address)
-			if e != nil {
-				http.Error(w, "Tunnel unavailable: "+p.connections.clean(e.Error()), 503)
-				return
-			}
-			raw, rw, e := w.(http.Hijacker).Hijack()
-			if e != nil {
-				result = e
-				remote.(*wsStream).setFailure(e)
-				remote.Close()
-				return
-			}
-			if _, e = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); e != nil {
-				raw.Close()
-				remote.(*wsStream).setFailure(e)
-				remote.Close()
-				return
-			}
-			if e = rw.Flush(); e != nil {
-				raw.Close()
-				remote.(*wsStream).setFailure(e)
-				remote.Close()
-				return
-			}
-			buffered := &bufferedConn{Conn: raw, reader: rw.Reader}
-			relay(buffered, remote.(*wsStream))
-			result = remote.(*wsStream).failure()
-			return
-		}
-		if r.URL.Scheme != "http" || r.URL.Host == "" {
-			result = fmt.Errorf("invalid proxy request: use absolute HTTP URL or CONNECT")
-			http.Error(w, "Use CONNECT for HTTPS", 400)
-			return
-		}
-		outgoing := r.Clone(observedHTTPContext(r.Context(), record))
-		if outgoing.Body != nil {
-			outgoing.Body = observedBody{outgoing.Body, record}
-		}
-		outgoing.RequestURI = ""
-		outgoing.Header = r.Header.Clone()
-		stripHop(outgoing.Header)
-		resp, e := transport.RoundTrip(outgoing)
-		if e != nil {
-			result = e
-			http.Error(w, "Proxy upstream unavailable", 502)
-			return
-		}
-		defer resp.Body.Close()
-		stripHop(resp.Header)
-		for k, vs := range resp.Header {
-			for _, v := range vs {
-				w.Header().Add(k, v)
-			}
-		}
-		record.update(func(e *connectionEvent) { e.HTTPStatus = resp.StatusCode })
-		w.WriteHeader(resp.StatusCode)
-		_, err := io.Copy(observedWriter{w, record}, resp.Body)
-		result = err
-	})
-}
-
-type bufferedConn struct {
+type trackedConn struct {
 	net.Conn
-	reader io.Reader
+	once    sync.Once
+	onClose func()
 }
 
-func (c *bufferedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
-func (c *bufferedConn) CloseWrite() error {
-	if x, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return x.CloseWrite()
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.onClose)
+	return err
+}
+
+func (c *trackedConn) CloseWrite() error {
+	if value, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return value.CloseWrite()
 	}
-	return c.Conn.Close()
+	return nil
 }
 
-type remoteResolver struct{}
-
-func (remoteResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
-	return ctx, nil, nil
+type liveConn struct {
+	*trackedConn
+	agent *agent
+	id    string
 }
+
+func (c *liveConn) Close() error {
+	c.agent.lifeMu.Lock()
+	delete(c.agent.live, c.trackedConn)
+	c.agent.lifeMu.Unlock()
+	return c.trackedConn.Close()
+}
+
+// serveSOCKS accepts authenticated SOCKS5 clients. The upstream is dialed before
+// the success reply is written, so a retry can never replay client bytes.
+func (a *agent) serveSOCKS(listener net.Listener) error {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		go a.handleSOCKS(conn)
+	}
+}
+
+func (a *agent) handleSOCKS(conn net.Conn) {
+	defer conn.Close()
+	record := a.connections.begin(conn.RemoteAddr().String(), "SOCKS5")
+	if record == nil {
+		return
+	}
+	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	cfg := a.config()
+	if err := socks5Negotiate(conn, cfg); err != nil {
+		record.finish(err)
+		return
+	}
+	target, err := readSOCKS5Request(conn)
+	if err != nil {
+		record.finish(err)
+		return
+	}
+	record.target(target, "queued")
+	ctx := context.WithValue(context.Background(), connectionContextKey{}, record)
+	remote, err := a.dial(ctx, "tcp", target)
+	if err != nil {
+		_ = writeSOCKS5Reply(conn, socksReplyFor(err))
+		record.categoryFor(err)
+		record.finish(err)
+		return
+	}
+	if err := writeSOCKS5Reply(conn, 0); err != nil {
+		remote.Close()
+		record.finish(err)
+		return
+	}
+	conn.SetDeadline(time.Time{})
+	limit := time.Now().Add(maxSessionSeconds * time.Second)
+	client := &timeoutConn{Conn: &trafficConn{Conn: conn, record: record}, idle: idleSessionSeconds * time.Second, deadline: limit}
+	remote = &timeoutConn{Conn: remote, idle: idleSessionSeconds * time.Second, deadline: limit}
+	result := relayTCP(client, remote)
+	remote.Close()
+	record.finish(result)
+}
+
+func socks5Negotiate(conn net.Conn, c agentConfig) error {
+	var header [2]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
+		return err
+	}
+	if header[0] != 5 {
+		return fmt.Errorf("invalid SOCKS version")
+	}
+	methods := make([]byte, header[1])
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return err
+	}
+	supportsUserPass := false
+	for _, method := range methods {
+		if method == 2 {
+			supportsUserPass = true
+		}
+	}
+	if !supportsUserPass {
+		_, _ = conn.Write([]byte{5, 0xff})
+		return fmt.Errorf("no supported authentication: username/password is required")
+	}
+	if _, err := conn.Write([]byte{5, 2}); err != nil {
+		return err
+	}
+	var authHeader [2]byte
+	if _, err := io.ReadFull(conn, authHeader[:]); err != nil {
+		return err
+	}
+	if authHeader[0] != 1 {
+		return fmt.Errorf("invalid SOCKS authentication version")
+	}
+	username := make([]byte, authHeader[1])
+	if _, err := io.ReadFull(conn, username); err != nil {
+		return err
+	}
+	var passwordLength [1]byte
+	if _, err := io.ReadFull(conn, passwordLength[:]); err != nil {
+		return err
+	}
+	password := make([]byte, passwordLength[0])
+	if _, err := io.ReadFull(conn, password); err != nil {
+		return err
+	}
+	expected := []byte(c.User + ":" + c.Password)
+	actual := append(append([]byte{}, username...), ':')
+	actual = append(actual, password...)
+	if len(expected) == 0 || subtle.ConstantTimeCompare(expected, actual) != 1 {
+		_, _ = conn.Write([]byte{1, 1})
+		return fmt.Errorf("proxy authentication failed")
+	}
+	_, err := conn.Write([]byte{1, 0})
+	return err
+}
+
+func readSOCKS5Request(conn net.Conn) (string, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
+		return "", err
+	}
+	if header[0] != 5 {
+		return "", fmt.Errorf("invalid SOCKS request version")
+	}
+	if header[1] != 1 {
+		_ = writeSOCKS5Reply(conn, 7)
+		return "", fmt.Errorf("SOCKS command unsupported: only TCP CONNECT is available")
+	}
+	var host string
+	switch header[3] {
+	case 1:
+		address := make([]byte, 4)
+		if _, err := io.ReadFull(conn, address); err != nil {
+			return "", err
+		}
+		host = net.IP(address).String()
+	case 4:
+		address := make([]byte, 16)
+		if _, err := io.ReadFull(conn, address); err != nil {
+			return "", err
+		}
+		host = net.IP(address).String()
+	case 3:
+		var length [1]byte
+		if _, err := io.ReadFull(conn, length[:]); err != nil {
+			return "", err
+		}
+		name := make([]byte, length[0])
+		if _, err := io.ReadFull(conn, name); err != nil {
+			return "", err
+		}
+		host = string(name)
+	default:
+		return "", fmt.Errorf("invalid SOCKS address type")
+	}
+	var port [2]byte
+	if _, err := io.ReadFull(conn, port[:]); err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port[:])))), nil
+}
+
+func writeSOCKS5Reply(conn net.Conn, code byte) error {
+	_, err := conn.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
+	return err
+}
+
+func socksReplyFor(err error) byte {
+	var proxyErr *proxyDialError
+	if errors.As(err, &proxyErr) {
+		switch proxyErr.Category {
+		case proxyCategoryTarget:
+			return 5
+		case proxyCategoryTimeout:
+			return 4
+		default:
+			return 1
+		}
+	}
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "target rejected"), strings.Contains(message, "private/local"),
+		strings.Contains(message, "port 25"), strings.Contains(message, "invalid target"),
+		strings.Contains(message, "requires host:port"):
+		return 2
+	default:
+		return 1
+	}
+}
+
+type trafficConn struct {
+	net.Conn
+	record *connectionRecord
+}
+
+func (c *trafficConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.record.traffic(n, 0)
+	}
+	return n, err
+}
+
+func (c *trafficConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.record.traffic(0, n)
+	}
+	return n, err
+}
+
+func (c *trafficConn) CloseWrite() error {
+	if value, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return value.CloseWrite()
+	}
+	return nil
+}
+
+// timeoutConn bounds both lifetime and inactivity. Every read or write extends
+// the idle deadline, so a connection that is actively transferring is not cut
+// off, while a dead client or upstream is reclaimed.
+type timeoutConn struct {
+	net.Conn
+	idle     time.Duration
+	deadline time.Time
+}
+
+func (c *timeoutConn) Read(p []byte) (int, error) {
+	c.arm()
+	return c.Conn.Read(p)
+}
+
+func (c *timeoutConn) Write(p []byte) (int, error) {
+	c.arm()
+	return c.Conn.Write(p)
+}
+
+func (c *timeoutConn) arm() {
+	next := time.Now().Add(c.idle)
+	if !c.deadline.IsZero() && c.deadline.Before(next) {
+		next = c.deadline
+	}
+	_ = c.Conn.SetDeadline(next)
+}
+
+func (c *timeoutConn) CloseWrite() error {
+	if value, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return value.CloseWrite()
+	}
+	return nil
+}
+
+func relayTCP(client, remote net.Conn) error {
+	var wait sync.WaitGroup
+	wait.Add(2)
+	errs := make(chan error, 2)
+	go func() {
+		defer wait.Done()
+		_, err := io.Copy(remote, client)
+		closeWrite(remote)
+		errs <- err
+	}()
+	go func() {
+		defer wait.Done()
+		_, err := io.Copy(client, remote)
+		closeWrite(client)
+		errs <- err
+	}()
+	first := <-errs
+	second := <-errs
+	wait.Wait()
+	for _, err := range []error{first, second} {
+		if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
+	return nil
+}
+
+func closeWrite(conn net.Conn) {
+	if value, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = value.CloseWrite()
+	}
+}
+
+func (a *agent) healthLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.stopCtx.Done():
+			return
+		case <-ticker.C:
+			a.runHealthCycle()
+		}
+	}
+}
+
+func (a *agent) runHealthCycle() {
+	cfg := a.config()
+	if cfg.Health.Disabled {
+		return
+	}
+	now := time.Now()
+	due := a.pool.due(now, cfg.Health.Concurrency)
+	if len(due) == 0 {
+		a.pool.evict(now, cfg.Health)
+		return
+	}
+	timeout := time.Duration(cfg.Health.TimeoutSeconds) * time.Second
+	if len(due) >= 4 && !directCanaryReachable(a.stopCtx, cfg.Health.Canaries, timeout) {
+		ids := make([]string, 0, len(due))
+		for _, item := range due {
+			ids = append(ids, item.ID)
+		}
+		a.pool.deferChecks(ids, 60*time.Second)
+		log.Printf("health_probe_deferred reason=local_canary_unreachable count=%d", len(due))
+		return
+	}
+	var wait sync.WaitGroup
+	for _, item := range due {
+		item := item
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			defer a.pool.finishCheck(item.ID)
+			a.probeUpstream(item, cfg, timeout)
+		}()
+	}
+	wait.Wait()
+	a.pool.evict(time.Now(), cfg.Health)
+}
+
+func (a *agent) probeUpstream(item dueProxy, cfg agentConfig, timeout time.Duration) {
+	start := time.Now()
+	_, err := checkTLSThroughProxy(a.stopCtx, cfg.UpstreamNetwork, item.Host, item.Port, cfg.Health.Canaries, timeout)
+	now := time.Now()
+	if err != nil {
+		category := proxyCategoryTimeout
+		var proxyErr *proxyDialError
+		if errors.As(err, &proxyErr) {
+			category = proxyErr.Category
+		}
+		a.pool.recordFailure(item.ID, category, a.connections.clean(err.Error()), now,
+			time.Duration(cfg.Health.CooldownSeconds)*time.Second,
+			time.Duration(cfg.Health.MaxBackoffSeconds)*time.Second,
+			cfg.Health.FailureThreshold)
+		return
+	}
+	next := now.Add(time.Duration(cfg.Health.IntervalSeconds) * time.Second)
+	a.pool.recordSuccess(item.ID, time.Since(start), next, now)
+}
+
+func (a *agent) scrapeLoop() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.stopCtx.Done():
+			return
+		case <-ticker.C:
+			cfg := a.config()
+			if !cfg.Fofa.Enabled {
+				continue
+			}
+			status := a.fofa.status(true, cfg.Fofa)
+			if status.Running {
+				continue
+			}
+			interval := time.Duration(cfg.Fofa.IntervalMinutes) * time.Minute
+			if status.LastAttempt != nil && time.Since(*status.LastAttempt) < interval {
+				continue
+			}
+			if err := a.triggerScrape(false); err != nil {
+				log.Printf("fofa_scrape_skipped error=%q", err)
+			}
+		}
+	}
+}
+
+func (a *agent) triggerScrape(manual bool) error {
+	cfg := a.config()
+	if !cfg.Fofa.Enabled {
+		return fmt.Errorf("FOFA 抓取未启用")
+	}
+	if cfg.Fofa.Email == "" || cfg.Fofa.APIKey == "" {
+		return fmt.Errorf("请先保存 FOFA 邮箱和 API Key")
+	}
+	if manual {
+		status := a.fofa.status(true, cfg.Fofa)
+		if status.Running {
+			return fmt.Errorf("FOFA 抓取正在进行")
+		}
+		if status.LastSuccess != nil {
+			wait := time.Duration(cfg.Fofa.MinRefreshMinutes)*time.Minute - time.Since(*status.LastSuccess)
+			if wait > 0 {
+				return fmt.Errorf("距上次成功抓取不足 %d 分钟，请稍后再试", cfg.Fofa.MinRefreshMinutes)
+			}
+		}
+	}
+	if !a.fofa.begin() {
+		return fmt.Errorf("FOFA 抓取正在进行")
+	}
+	go a.runScrape(cfg)
+	return nil
+}
+
+func (a *agent) runScrape(cfg agentConfig) {
+	ctx, cancel := context.WithTimeout(a.stopCtx, time.Duration(cfg.Fofa.TimeoutSeconds)*time.Second)
+	defer cancel()
+	results, pages, err := a.fofa.search(ctx, cfg.Fofa)
+	if err != nil {
+		a.fofa.finish(err, 0, 0, 0, 0, pages)
+		log.Printf("fofa_scrape_failed error=%q", err)
+		return
+	}
+	now := time.Now()
+	added, duplicate, rejected := 0, 0, 0
+	for _, item := range results {
+		switch a.pool.addCandidate(item.Host, item.Port, item.Country, now) {
+		case "added":
+			added++
+		case "duplicate":
+			duplicate++
+		default:
+			rejected++
+		}
+	}
+	a.fofa.finish(nil, len(results), added, duplicate, rejected, pages)
+	log.Printf("fofa_scrape_ok total=%d added=%d duplicate=%d rejected=%d pages=%d pool=%d",
+		len(results), added, duplicate, rejected, pages, a.pool.count())
+	if a.pool.summary(now).BelowTarget {
+		a.pool.forceCheckAll()
+	}
+}
+
+func (a *agent) stats() map[string]any {
+	cfg := a.config()
+	now := time.Now()
+	summary := a.pool.summary(now)
+	logging := a.loggingStatus()
+	return map[string]any{
+		"version":                 buildVersion(),
+		"started_at":              a.started,
+		"uptime_seconds":          int64(time.Since(a.started).Seconds()),
+		"readiness":               summary.Readiness,
+		"active":                  a.active.Load(),
+		"opening_or_active":       len(a.slots),
+		"max_connections":         cap(a.slots),
+		"success":                 a.success.Load(),
+		"failed":                  a.failed.Load(),
+		"rejected_limit":          a.rejectedLimit.Load(),
+		"rejected_private":        a.rejectedPrivate.Load(),
+		"rejected_no_upstream":    a.noUpstream.Load(),
+		"cached_target_failures":  a.cachedTargetFailures.Load(),
+		"cooling_targets":         a.targets.cooling(),
+		"target_retry_policy":     "单目标首连探测；目标失败按代理退避 30 秒至 10 分钟；代理失败只影响新连接",
+		"logging":                 logging,
+		"upstream_network":        cfg.UpstreamNetwork,
+		"socks_addr":              cfg.SOCKS,
+		"dashboard_addr":          cfg.Dashboard,
+		"pool":                    summary,
+		"fofa":                    a.fofa.status(cfg.Fofa.Enabled, cfg.Fofa),
+		"health":                  cfg.Health,
+		"pool_settings":           cfg.Pool,
+		"pool_save_error":         a.pool.saveError(),
+		"max_connection_seconds":  maxSessionSeconds,
+		"max_connection_idle_sec": idleSessionSeconds,
+	}
+}
+
 func runAgent(path string) error {
-	c, e := loadAgentConfig(path)
-	if e != nil {
-		return e
+	c, err := loadAgentConfig(path)
+	if err != nil {
+		return err
 	}
-	p, e := newProvider(c)
-	if e != nil {
-		return e
+	a, err := newAgent(c)
+	if err != nil {
+		return err
 	}
-	logs, logErr := startRuntimeLogs(c, p)
+	logs, logErr := startRuntimeLogs(c, a)
 	if logErr != nil {
-		p.shutdown()
+		a.shutdown()
 		return fmt.Errorf("cannot initialize bounded logs: %w", logErr)
 	}
-	defer func() { p.shutdown(); logs.Close() }()
-	errors := make(chan error, 3)
-	listener, e := net.Listen("tcp", c.SOCKS)
-	if e != nil {
-		return e
+	defer func() { a.shutdown(); logs.Close() }()
+
+	errorsChan := make(chan error, 3)
+	listener, err := net.Listen("tcp", c.SOCKS)
+	if err != nil {
+		return err
 	}
 	defer listener.Close()
-	go func() { errors <- serveObservedSOCKS(listener, c, p) }()
-	proxyServer := &http.Server{Addr: c.HTTP, Handler: httpProxy(c, p), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 * 1024}
-	defer proxyServer.Close()
-	go func() { errors <- proxyServer.ListenAndServe() }()
-	monitorServer := &http.Server{Addr: c.Dashboard, Handler: dashboardHandler(c, p), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	go func() { errorsChan <- a.serveSOCKS(listener) }()
+	go a.healthLoop()
+	go a.scrapeLoop()
+	go a.pool.flushLoop(a.stopCtx.Done())
+
+	monitorServer := &http.Server{Addr: c.Dashboard, Handler: dashboardHandler(c, a), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	defer monitorServer.Close()
-	go func() { errors <- monitorServer.ListenAndServe() }()
-	log.Printf("TCP tunnel proxy started HTTP=%s SOCKS5=%s regions=%d CA=not-required", c.HTTP, c.SOCKS, len(c.Nodes))
+	go func() { errorsChan <- monitorServer.ListenAndServe() }()
+
+	log.Printf("SOCKS5 proxy pool started SOCKS5=%s dashboard=%s pool=%d min_healthy=%d fofa_enabled=%t",
+		c.SOCKS, c.Dashboard, a.pool.count(), c.Pool.MinHealthy, c.Fofa.Enabled)
+
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(signals)
 	select {
-	case e := <-errors:
-		return e
+	case err := <-errorsChan:
+		return err
 	case <-signals:
 		return nil
 	}
-}
-
-// Keep repetitive client errors from filling the disk while retaining samples.
-type limitedSOCKSLog struct {
-	mu                sync.Mutex
-	start             time.Time
-	count, suppressed int
-}
-
-func (w *limitedSOCKSLog) Write(b []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if time.Since(w.start) > time.Minute {
-		if w.suppressed > 0 {
-			fmt.Fprintf(log.Writer(), "proxy repeated_errors_suppressed=%d in_previous_minute\n", w.suppressed)
-		}
-		w.start = time.Now()
-		w.count = 0
-		w.suppressed = 0
-	}
-	w.count++
-	if w.count > 20 {
-		w.suppressed++
-		return len(b), nil
-	}
-	return log.Writer().Write(b)
 }

@@ -1,4 +1,4 @@
-"""Exercise authenticated local monitoring without invoking cloud nodes."""
+"""Exercise authenticated local monitoring without contacting FOFA or proxies."""
 import base64
 import contextlib
 import http.server
@@ -41,7 +41,7 @@ class WatchdogTests(unittest.TestCase):
                     return
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"nodes":[],"mode":"tcp-tunnel-no-mitm","readiness":"blocked"}')
+                self.wfile.write(b'{"pool":{"eligible":0,"readiness":"blocked"},"version":"test"}')
             def log_message(self, *args):
                 pass
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
@@ -50,18 +50,16 @@ class WatchdogTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             stack.callback(server.shutdown)
-            sockets = [stack.enter_context(socket.socket()) for _ in range(2)]
-            for sock in sockets:
-                sock.bind(("127.0.0.1", 0))
-                sock.listen(4)
+            socks = stack.enter_context(socket.socket())
+            socks.bind(("127.0.0.1", 0))
+            socks.listen(4)
             config = {"dashboard_addr": f"127.0.0.1:{server.server_port}",
-                      "http_addr": f"127.0.0.1:{sockets[0].getsockname()[1]}",
-                      "socks_addr": f"127.0.0.1:{sockets[1].getsockname()[1]}",
+                      "socks_addr": f"127.0.0.1:{socks.getsockname()[1]}",
                       "user": "test-user", "password": "test-password"}
             path = Path(directory) / "agent.json"
             path.write_text(json.dumps(config))
             state = Path(directory) / "state"
-            with mock.patch.object(watchdog, "CONFIG", path), mock.patch.object(watchdog, "STATE", state), mock.patch.object(watchdog.subprocess, "run") as restart:
+            with mock.patch.object(watchdog, "CONFIG", path), mock.patch.object(watchdog, "STATE", state), mock.patch.object(watchdog, "SERVICE", "scf-tunnel-proxy"), mock.patch.object(watchdog.subprocess, "run") as restart:
                 watchdog.main()
                 self.assertEqual(state.read_text(), "0")
                 restart.assert_not_called()

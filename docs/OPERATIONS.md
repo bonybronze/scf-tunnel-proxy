@@ -1,64 +1,41 @@
 # 部署、升级与日常运维
 
-## 通用部署目录
+## 通用安装目录
 
 | 路径 | 内容 |
-|---|---|
+| --- | --- |
 | `/opt/scf-tunnel-proxy/scf-tunnel` | 当前入口程序 |
-| `/etc/scf-tunnel-proxy/agent.json` | 代理认证、节点令牌、节点清单 |
-| `/var/lib/scf-tunnel-proxy/usage.json` | 本地费用估算账本（兼容旧部署），升级时必须保留 |
-| `/var/lib/scf-tunnel-proxy/provider-daily-usage.json` | 各 Cloudflare 配额组的每日尝试计数，升级时必须保留 |
-| `/var/lib/scf-tunnel-proxy/service.log` | 有大小上限的运行日志 |
-| `/var/lib/scf-tunnel-proxy/connections.jsonl` | 有大小上限的连接结构化日志与恢复来源 |
+| `/etc/scf-tunnel-proxy/agent.json` | 基础配置：监听、账号、池和 FOFA 默认值 |
+| `/etc/scf-tunnel-proxy/settings.json` | 页面保存的运行时覆盖（含密钥） |
+| `/var/lib/scf-tunnel-proxy/pool.json` | 代理池与健康状态 |
+| `/var/lib/scf-tunnel-proxy/service.log` | 有界运行日志 |
+| `/var/lib/scf-tunnel-proxy/connections.jsonl` | 有界连接事件与恢复来源 |
 | `/etc/systemd/system/scf-tunnel-proxy.service` | 主服务 |
 | `/etc/systemd/system/scf-tunnel-proxy-watchdog.timer` | 每两分钟本地检查 |
 
-默认服务用户为 `scftunnel`。配置由 root 持有、服务组可读；数据目录仅服务用户可访问。运行时不读取 Cloudflare 管理 API Token。
+现场历史部署使用 `cloudproxypool`、`/opt/cloudproxypool/scf-tunnel`、`/etc/cloudproxypool/tunnel.json` 和 `/var/lib/cloudproxypool`。两种命名都只提供同一个 SOCKS5 入口；迁移见 [MIGRATION.md](MIGRATION.md)。
 
-## 首次部署顺序
+默认服务用户为 `scftunnel`。配置由 root 持有、服务组可读；数据目录仅服务用户可访问。入口不持有 Cloudflare 管理密钥，也不再部署任何云端隧道。
 
-1. 构建与入口 Linux 架构匹配的二进制。
-2. 按 [Cloudflare 节点](CLOUDFLARE.md) 部署至少一个 Worker，保留节点令牌、地址与配额组。
-3. 用 `ops/configure.py` 生成入口配置。
-4. 将二进制、`ops/` 和私有 `agent.json` 安全送到入口服务器，执行 `-check` 检查配置。
-5. 运行安装脚本，只向可信客户端开放代理端口；面板保留回环监听，通过 SSH 隧道访问。
-6. 实际测试正确/错误认证、HTTP、HTTPS、SOCKS5、目标不可达、连接复用及预期并发，再投入使用。
+## 首次部署
 
-## 更新云端 Worker
+1. 构建与服务器架构匹配的二进制。
+2. 用 `ops/configure.py` 生成私有配置；FOFA 凭据可留到页面填写。
+3. 将二进制、`ops/` 和私有配置送到服务器，执行 `-check`。
+4. 运行 `ops/install.sh`；只向可信客户端开放 `10801`，控制台保留回环监听。
+5. 登录页面，填写 FOFA 邮箱/API Key，启用抓取。
+6. 验证认证、真实 HTTPS、错误目标、池状态、日志和预期并发。
 
-```bash
-python3 deploy/cloudflare.py --credentials /path/to/private/cloudflare.toml --no-register
-```
-
-工具只更新自己标记为管理的 Worker；同名但不属于本工具的函数会拒绝覆盖。既有节点令牌会保留，避免把 Worker 更新成入口无法认证的状态。
-
-先更新 Worker，再更新入口；协议 2 兼容旧入口建立的连接。发布过程和平台更新可能影响长连接，应选择合适维护窗口。
-
-单个账号部署失败时，脚本退出非零并保留结果，不覆盖入口配置；其他账号已更新的 Worker 仍存在。排查后重新执行。
-
-## 更新入口
-
-先检查现有 `agent.json` 中账号、令牌、节点和账本路径，备份当前配置、数据和旧二进制，然后：
-
-```bash
-sudo bash ops/install.sh dist/scf-tunnel-linux-amd64 config/agent.json
-```
-
-该脚本不会清空账本。正常停止会关闭活跃隧道并结算，更新会使客户端需要重连。若需要同时修改节点清单，先验证云端新节点可用，再更新入口配置。
-
-安装脚本面向通用路径，不会自动迁移本次历史部署；见 [迁移说明](EXISTING_DEPLOYMENT.md)。
-
-## 启停与日志
+## 启动、停止与日志
 
 ```bash
 sudo systemctl status scf-tunnel-proxy --no-pager
 sudo systemctl restart scf-tunnel-proxy
 sudo tail -100 /var/lib/scf-tunnel-proxy/service.log
 curl --user YOUR_PROXY_USER -s http://127.0.0.1:8081/api/stats
-sudo cat /var/lib/scf-tunnel-proxy/provider-daily-usage.json
 ```
 
-主服务异常退出后约 10 秒重启；正常管理员停止不会被主服务自身拉起，但健康检查仍可能恢复它。**停用时同时关闭健康检查**：
+主服务异常退出后约 10 秒重启。正常管理员停止不会被主服务自身拉起，但本地健康检查仍可能恢复它。需要完全停用时同时关闭两者：
 
 ```bash
 sudo systemctl disable --now scf-tunnel-proxy-watchdog.timer scf-tunnel-proxy
@@ -70,40 +47,57 @@ sudo systemctl disable --now scf-tunnel-proxy-watchdog.timer scf-tunnel-proxy
 sudo systemctl enable --now scf-tunnel-proxy scf-tunnel-proxy-watchdog.timer
 ```
 
-本地检查每两分钟访问回环面板并检查入口端口，连续两次异常才重启。不通过云端访问第三方网站，因此不会周期性创建收费隧道；它也不能证明某个目标站点可达。
+本地检查每两分钟访问回环控制台并连接 `socks_addr`，连续两次异常才重启。它不访问 FOFA、公共代理或第三方目标，因此不会因为上游整体失效而反复重启。
 
-程序在写入前检查文件大小并自动轮转。运行日志 `service.log` 与连接日志 `connections.jsonl` 各默认最多 5 MiB、2 份旧文件，两类日志合计最多约 30 MiB；旧文件编号为 `.1`、`.2`。权限为 600，目录限服务用户访问。配置页“日志与节点网络”可设置 1–100 MiB、0–5 份备份，并开关连接日志。下调上限时按完整行保留文件尾部，使已保留文件也符合新上限。
+## 代理池维护
 
-连接日志通过容量 512 的异步队列写入，避免慢磁盘阻塞转发；若丢弃记录或写入失败，监控页显示计数。已建立与已结束各记录一次，含来源、目标、时间、区域、流量、尝试和分类错误；不保存请求路径、正文、认证头或密码/节点令牌。内存保留最近 1,000 条结束记录，重启时从仍保留的文件恢复。进程崩溃、断电或队列积压时可能缺记录；没有结束事件不能推断会话一直活跃。
+- 后台按 `fofa.interval_minutes` 抓取；失焦的自动抓取不会因为页面关闭而停止。
+- 后台按 `health.interval_seconds` 检查到期节点；并发受 `health.concurrency` 限制。
+- 页面“立即抓取”受 `min_refresh_minutes` 限制；“立即检查”只把到期节点提前，不会无限并发。
+- 池低于 `min_healthy` 时页面显示降级，并触发更积极的检查/抓取。
+- 删除或停用节点只影响新连接，不迁移已有连接。
+- `pool.json` 损坏时会被改名为 `.corrupt-*` 备份，服务以空池启动；修好后由 FOFA 重新补充。
 
-重复 SOCKS 错误每分钟采样并汇总；启动前及致命启动错误由 systemd journal 保管。通用安装器升级时先把旧日志放入 root 专属备份，再清理旧 `/var/log` 日志并切换，避免继续依赖每天一次的 logrotate。详情见 [日志与诊断](LOGGING.md)。
+### 为什么健康检查不查出口 IP
+
+出口 IP 检查需要额外请求第三方服务，且不能证明代理可连接你的目标。当前检查验证 SOCKS5 握手、CONNECT 和 TLS 证书，足以发现大部分不可用节点，但不会给出“匿名”或“未被封禁”的保证。
 
 ## 备份与恢复
 
-备份必须包括：运行配置、账本、旧二进制、部署用节点令牌及必要管理配置。备份包含敏感信息，权限应为 600，保存在可信位置。
+必须备份：
 
-恢复时使用相互匹配的节点令牌、节点 URL 与 Worker Secret。不要为了恢复连接删除 `usage.json` 或 `provider-daily-usage.json`；也不要让旧进程与新进程同时写同一份账本。历史月份和活跃连接的估算不是精确的云结算金额。
+- `/etc/.../agent.json` 或 `tunnel.json`；
+- `/etc/.../settings.json`；
+- `/var/lib/.../pool.json`；
+- 旧二进制和 systemd 文件。
 
-安装脚本在已有通用部署上更新前，会生成 root 专属备份到 `/var/backups/`。安装器在切换后执行带认证的本地检查；失败时恢复旧程序、配置与服务文件，再恢复此前运行的服务。它不会倒退费用/配额账本。磁盘损坏、断电或强制终止安装器时仍需人工恢复；备份目录会保留以便核对。
+`pool.json` 保存健康历史；恢复空文件会丢失退避和成功计数，但不是配置错误。`settings.json` 含 FOFA Key 和管理 Key，备份权限应为 600，保存在可信位置。
 
-## 密钥与成本
+恢复时不要让旧进程和新进程同时写同一份 `pool.json`。
 
-- Cloudflare 管理 API Token 只放在部署环境或权限 600 的本地配置，不给入口进程。
-- 节点令牌只放在入口私有配置和 Worker Secret；不要把真实节点清单或带密码的配置提交 Git。
-- 后台 API 管理 Key 独立于登录密码；需要自动化调用管理接口时使用，重设后旧 Key 立即失效。
-- 代理入口必须限制网络可达范围。HTTP/SOCKS5 入口认证没有独立传输加密，应由可信内网或 VPN 保护。
-- 需要轮换节点令牌时，计划同步更新入口和 Worker Secret，并验证。当前部署工具故意不自动轮换已有令牌。
-- Cloudflare 免费额度按账号计算；本项目不创建账单告警，也不代替 Cloudflare 用量面板。
+## 升级
 
+1. `-check` 新二进制和新配置。
+2. 备份私有配置、`settings.json`、`pool.json`、旧二进制和 systemd 文件。
+3. 安排客户端可重连的窗口；升级会断开已有连接。
+4. 替换二进制并重启。
+5. 验证本地检查、认证、真实 HTTPS、错误目标、FOFA 抓取和池状态。
+6. 确认 `10800` 没有监听。
 
-监控页及状态接口现在要求使用现有代理账号密码登录。升级时同步更新健康检查程序，否则旧请求收到 401 会触发误重启。连接明细、流量口径与记录保留见 [实时连接监控](MONITORING.md)。
+通用安装器在失败时会恢复旧程序、配置和服务文件，但不会回滚 `pool.json`；安装前请自行备份。
 
-## 长期运行验收与状态含义
+## 密钥与网络
 
-控制台分别显示本次进程持续运行时间、可选择节点数，以及最近真实建连成功时间。节点初始状态为“尚未验证”；冷却、额度耗尽和停用分别展示。“可尝试”不是目标可达承诺，“已验证可连接”也只代表已有连接记录。
+- FOFA API Key 只放在权限 600 的配置或环境变量中；不会从设置读取接口返回，也不会写入日志。
+- 后台 API 管理 Key 独立于登录密码；重设后旧 Key 立即失效。
+- SOCKS5 认证和 HTTP Basic 本身不加密。入口应只对可信内网、VPN 或 SSH 隧道开放。
+- 不要开放 `8081` 到公网；推荐 SSH 端口转发。
+- 公共代理可观察目标域名/端口和明文 HTTP；HTTPS 仍由客户端验证目标证书。
 
-修改账户、目标范围、预算等普通配置时，完全未改变的节点保留故障冷却、成功计数与最近错误。修改节点自身地址、令牌等配置时重建其运行状态。已有 TCP 连接继续使用原配置。
+## 已知运维边界
 
-7×24 运行是设计方向，不是单机可用性 SLA。本版本不包含跨入口高可用或会话迁移。主机故障、网络中断、平台维护、配额和连接上限仍可能导致中断；客户端必须支持重连。需要入口冗余时部署独立入口与独立账本，不能让多个进程共用一份本地账本，也不能因此把同一个 Cloudflare 账号的配额重复计算。
-
-升级前：备份私有配置，检查新版本 `-check`，安排允许客户端重连的窗口。升级后：确认本地检查通过，再验证一条真实 HTTPS 连接、错误目标、其他账号回退、配额计数与日志。不要用删除账本或重启服务绕过本地配额保护。
+- 单入口是主机级单点，不提供跨机器高可用或会话迁移。
+- 公共代理可能整批失效；没有手工稳定节点作为回退。
+- 健康检查依赖公网 TLS 金丝雀；本机断网时整批检查推迟，不会把所有节点标记为坏。
+- 已建立连接不会因池变更迁移；目标失败按“目标 + 上游”退避。
+- 日志、连接历史和队列均有上限；崩溃或断电可能丢失最近事件。

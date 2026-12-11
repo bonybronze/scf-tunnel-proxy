@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -19,60 +19,54 @@ import (
 
 type runtimeSettings struct {
 	Logging         *logConfig   `json:"logging,omitempty"`
-	NodeNetwork     string       `json:"node_network,omitempty"`
+	UpstreamNetwork string       `json:"upstream_network,omitempty"`
 	User            string       `json:"user"`
 	Password        string       `json:"password,omitempty"`
 	ManagementToken string       `json:"management_token,omitempty"`
-	Budget          float64      `json:"monthly_limit_yuan"`
 	Allow           []string     `json:"target_allow"`
 	Deny            []string     `json:"target_deny"`
 	Ports           []int        `json:"target_ports"`
-	Strategy        string       `json:"routing_strategy"`
-	PaidDisabled    bool         `json:"paid_fallback_disabled"`
-	CFDaily         int          `json:"cloudflare_daily_limit"`
-	Nodes           []nodeConfig `json:"nodes"`
+	Pool            poolSettings `json:"pool"`
+	Fofa            fofaConfig   `json:"fofa"`
+	Health          healthConfig `json:"health"`
 }
 
-func (c agentConfig) settingsPath() string {
-	if c.SettingsPath != "" {
-		return c.SettingsPath
-	}
-	return filepath.Join(filepath.Dir(c.Ledger), "settings.json")
-}
-func (c agentConfig) dailyLimit() int {
-	if c.CFDaily == nil {
-		return 90000
-	}
-	return *c.CFDaily
-}
 func settingsFrom(c agentConfig) runtimeSettings {
 	options := c.logOptions()
-	network := c.NodeNetwork
-	if network == "" {
-		network = "auto"
+	return runtimeSettings{
+		Logging:         &options,
+		UpstreamNetwork: c.UpstreamNetwork,
+		User:            c.User,
+		Password:        c.Password,
+		ManagementToken: c.ManagementToken,
+		Allow:           c.TargetAllow,
+		Deny:            c.TargetDeny,
+		Ports:           c.TargetPorts,
+		Pool:            c.Pool,
+		Fofa:            c.Fofa,
+		Health:          c.Health,
 	}
-	return runtimeSettings{Logging: &options, NodeNetwork: network, User: c.User, Password: c.Password, ManagementToken: c.ManagementToken, Budget: c.Budget, Allow: c.TargetAllow, Deny: c.TargetDeny, Ports: c.TargetPorts, Strategy: c.Strategy, PaidDisabled: c.PaidDisabled, CFDaily: c.dailyLimit(), Nodes: c.Nodes}
 }
+
 func applySettings(c agentConfig, s runtimeSettings) agentConfig {
 	if s.Logging != nil {
 		c.Logging = s.Logging
 	}
-	if s.NodeNetwork != "" {
-		c.NodeNetwork = s.NodeNetwork
+	if s.UpstreamNetwork != "" {
+		c.UpstreamNetwork = s.UpstreamNetwork
 	}
 	c.User = s.User
 	c.Password = s.Password
 	c.ManagementToken = s.ManagementToken
-	c.Budget = s.Budget
 	c.TargetAllow = s.Allow
 	c.TargetDeny = s.Deny
 	c.TargetPorts = s.Ports
-	c.Strategy = s.Strategy
-	c.PaidDisabled = s.PaidDisabled
-	c.CFDaily = &s.CFDaily
-	c.Nodes = s.Nodes
+	c.Pool = s.Pool
+	c.Fofa = s.Fofa
+	c.Health = s.Health
 	return c
 }
+
 func readSettings(c agentConfig) (agentConfig, error) {
 	raw, err := os.ReadFile(c.settingsPath())
 	if os.IsNotExist(err) {
@@ -85,17 +79,25 @@ func readSettings(c agentConfig) (agentConfig, error) {
 	if json.Unmarshal(raw, &s) != nil {
 		return c, fmt.Errorf("invalid runtime settings JSON")
 	}
-	if err = validateSettings(s); err != nil {
+	// Old settings are accepted so that user/password and target rules survive
+	// an upgrade. Cloudflare nodes and cost fields are simply ignored.
+	if strings.Contains(string(raw), `"nodes"`) || strings.Contains(string(raw), `"routing_strategy"`) ||
+		strings.Contains(string(raw), `"cloudflare_daily_limit"`) || strings.Contains(string(raw), `"monthly_limit_yuan"`) {
+		log.Printf("settings_legacy_cloudflare_fields_ignored path=%s", c.settingsPath())
+	}
+	next := withDefaults(applySettings(c, s))
+	if err = validateSettings(settingsFrom(next)); err != nil {
 		return c, err
 	}
-	return applySettings(c, s), nil
+	return next, nil
 }
+
 func validateSettings(s runtimeSettings) error {
 	if s.Logging != nil && !validLogConfig(*s.Logging) {
 		return fmt.Errorf("日志单文件上限需为 1–100 MB，保留旧文件数需为 0–5")
 	}
-	if s.NodeNetwork != "" && s.NodeNetwork != "auto" && s.NodeNetwork != "ipv4" && s.NodeNetwork != "ipv6" {
-		return fmt.Errorf("节点网络应为自动、IPv4 或 IPv6")
+	if s.UpstreamNetwork != "" && s.UpstreamNetwork != "auto" && s.UpstreamNetwork != "ipv4" && s.UpstreamNetwork != "ipv6" {
+		return fmt.Errorf("上游网络应为自动、IPv4 或 IPv6")
 	}
 	if strings.TrimSpace(s.User) == "" || len(s.User) > 128 || strings.ContainsAny(s.User, ":\r\n") || len(s.Password) < 8 || len(s.Password) > 255 {
 		return fmt.Errorf("账号不能为空且不能含冒号；密码需为 8–255 字节")
@@ -103,40 +105,93 @@ func validateSettings(s runtimeSettings) error {
 	if s.ManagementToken != "" && (len(s.ManagementToken) < 32 || len(s.ManagementToken) > 256 || strings.ContainsAny(s.ManagementToken, " \t\r\n\x00")) {
 		return fmt.Errorf("后台管理 Key 需为 32–256 字节且不能包含空白字符")
 	}
-	if s.Budget <= 0 || s.Budget > 100000 || math.IsNaN(s.Budget) || math.IsInf(s.Budget, 0) {
-		return fmt.Errorf("月预算需大于 0，且不超过 100000 元")
+	if s.Pool.MaxSize < 1 || s.Pool.MaxSize > 20000 {
+		return fmt.Errorf("代理池容量需为 1–20000")
 	}
-	if s.Strategy != "quota_aware" && s.Strategy != "round_robin" && s.Strategy != "free_first" {
-		return fmt.Errorf("请选择按账号额度粘性优先或每个新连接轮换")
+	if s.Pool.MinHealthy < 1 || s.Pool.MinHealthy > s.Pool.MaxSize {
+		return fmt.Errorf("可用节点目标需为 1–池容量")
 	}
-	if s.CFDaily < 0 || s.CFDaily > 100000 {
-		return fmt.Errorf("Cloudflare 本地每日限额需为 0–100000")
+	if s.Pool.MaxPerProxy < 1 || s.Pool.MaxPerProxy > 64 {
+		return fmt.Errorf("每个上游代理的并发连接需为 1–64")
 	}
-	if s.Nodes == nil || len(s.Nodes) > 64 {
-		return fmt.Errorf("请提供 0–64 个节点的列表；空列表表示不启用转发")
+	if s.Pool.Selection != "weighted" && s.Pool.Selection != "round_robin" {
+		return fmt.Errorf("出口选择策略应为健康度加权或轮换")
 	}
-	seenURLs := map[string]bool{}
-	for _, n := range s.Nodes {
-		if seenURLs[n.URL] {
-			return fmt.Errorf("节点地址重复，请合并重复节点")
+	if s.Pool.StatePath == "" || !filepath.IsAbs(s.Pool.StatePath) {
+		return fmt.Errorf("代理池状态文件必须使用绝对路径")
+	}
+	if s.Fofa.Enabled {
+		if strings.TrimSpace(s.Fofa.Email) == "" || len(s.Fofa.Email) > 320 || strings.ContainsAny(s.Fofa.Email, "\r\n\x00") {
+			return fmt.Errorf("启用 FOFA 时必须填写账号邮箱")
 		}
-		seenURLs[n.URL] = true
-		u, e := url.Parse(n.URL)
-		if e != nil || u.Scheme != "wss" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(n.URL) > 2048 {
-			return fmt.Errorf("节点地址必须是无账号、查询参数的 wss:// 地址")
+		if s.Fofa.APIKey == "" || len(s.Fofa.APIKey) > 512 || strings.ContainsAny(s.Fofa.APIKey, " \t\r\n\x00") {
+			return fmt.Errorf("启用 FOFA 时必须填写 API Key")
 		}
-		if len(n.Region) > 128 || n.Region == "" || len(n.Token) > 256 || len(n.AccessCookie) > 4096 || len(n.QuotaGroup) > 128 || strings.ContainsAny(n.Region+n.QuotaGroup+n.Token+n.AccessCookie, "\r\n\x00") {
-			return fmt.Errorf("节点名称不能为空，令牌最长 256 字节")
+	}
+	base, err := url.Parse(s.Fofa.BaseURL)
+	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		return fmt.Errorf("FOFA API 地址必须是 https:// 地址且不带账号、查询参数")
+	}
+	if strings.TrimSpace(s.Fofa.Query) == "" || len(s.Fofa.Query) > 1024 || strings.ContainsAny(s.Fofa.Query, "\r\n\x00") {
+		return fmt.Errorf("FOFA 查询语句不能为空且最长 1024 字节")
+	}
+	if s.Fofa.PageSize < 1 || s.Fofa.PageSize > 1000 {
+		return fmt.Errorf("FOFA 每页数量需为 1–1000")
+	}
+	if s.Fofa.MaxPages < 1 || s.Fofa.MaxPages > 100 {
+		return fmt.Errorf("FOFA 最大页数需为 1–100")
+	}
+	if s.Fofa.MaxResults < 1 || s.Fofa.MaxResults > 10000 {
+		return fmt.Errorf("FOFA 单次最大结果数需为 1–10000")
+	}
+	if s.Fofa.IntervalMinutes < 15 || s.Fofa.IntervalMinutes > 10080 {
+		return fmt.Errorf("FOFA 抓取间隔需为 15–10080 分钟")
+	}
+	if s.Fofa.MinRefreshMinutes < 1 || s.Fofa.MinRefreshMinutes > 1440 {
+		return fmt.Errorf("FOFA 手动刷新最短间隔需为 1–1440 分钟")
+	}
+	if s.Fofa.TimeoutSeconds < 5 || s.Fofa.TimeoutSeconds > 120 {
+		return fmt.Errorf("FOFA 请求超时需为 5–120 秒")
+	}
+	if s.Fofa.MaxAgeDays < 0 || s.Fofa.MaxAgeDays > 3650 {
+		return fmt.Errorf("FOFA 结果最大时效需为 0–3650 天")
+	}
+	if s.Health.IntervalSeconds < 30 || s.Health.IntervalSeconds > 86400 {
+		return fmt.Errorf("健康检查间隔需为 30–86400 秒")
+	}
+	if s.Health.TimeoutSeconds < 2 || s.Health.TimeoutSeconds > 60 {
+		return fmt.Errorf("健康检查超时需为 2–60 秒")
+	}
+	if s.Health.Concurrency < 1 || s.Health.Concurrency > 256 {
+		return fmt.Errorf("健康检查并发需为 1–256")
+	}
+	if len(s.Health.Canaries) == 0 || len(s.Health.Canaries) > 8 {
+		return fmt.Errorf("请配置 1–8 个健康检查金丝雀目标")
+	}
+	for _, canary := range s.Health.Canaries {
+		address, e := normalizeTarget(canary)
+		if e != nil {
+			return fmt.Errorf("健康检查目标格式无效：%s", canary)
 		}
-		if n.AccessCookieFile != "" && (len(n.AccessCookieFile) > 1024 || !filepath.IsAbs(n.AccessCookieFile)) {
-			return fmt.Errorf("预览 Cookie 文件必须使用绝对路径")
+		host, _, _ := net.SplitHostPort(address)
+		if ip := net.ParseIP(host); ip != nil && !publicTargetIP(ip) {
+			return fmt.Errorf("健康检查目标必须是公网地址：%s", canary)
 		}
-		if n.Provider != "" && n.Provider != cloudflareProvider {
-			return fmt.Errorf("仅支持 Cloudflare 节点；请删除旧平台节点或重新部署为 Worker")
-		}
-		if n.Rates != nil && !n.Rates.valid() {
-			return fmt.Errorf("旧版节点单价字段必须为有限的非负数")
-		}
+	}
+	if s.Health.FailureThreshold < 1 || s.Health.FailureThreshold > 100 {
+		return fmt.Errorf("健康检查失败阈值需为 1–100")
+	}
+	if s.Health.CooldownSeconds < 30 || s.Health.CooldownSeconds > 86400 {
+		return fmt.Errorf("失败冷却需为 30–86400 秒")
+	}
+	if s.Health.MaxBackoffSeconds < s.Health.CooldownSeconds || s.Health.MaxBackoffSeconds > 604800 {
+		return fmt.Errorf("最大退避需不小于冷却时间且不超过 604800 秒")
+	}
+	if s.Health.EvictAfterFailures < 1 || s.Health.EvictAfterFailures > 10000 {
+		return fmt.Errorf("淘汰失败次数需为 1–10000")
+	}
+	if s.Health.EvictAfterHours < 1 || s.Health.EvictAfterHours > 8760 {
+		return fmt.Errorf("淘汰最长未成功时间需为 1–8760 小时")
 	}
 	if len(s.Allow)+len(s.Deny) > 400 || len(s.Ports) > 128 {
 		return fmt.Errorf("目标规则或端口数量过多")
@@ -166,6 +221,7 @@ func validateSettings(s runtimeSettings) error {
 	}
 	return nil
 }
+
 func targetMatches(host, rule string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	rule = strings.ToLower(strings.TrimSuffix(rule, "."))
@@ -183,6 +239,7 @@ func targetMatches(host, rule string) bool {
 	}
 	return host == rule
 }
+
 func targetAllowed(c agentConfig, address string) bool {
 	host, port, e := net.SplitHostPort(address)
 	if e != nil {
@@ -215,44 +272,27 @@ func targetAllowed(c agentConfig, address string) bool {
 	}
 	return true
 }
-func (p *provider) config() agentConfig { return *p.configValue.Load() }
 
-// Compare effective defaults, since the UI may make implicit provider/rates explicit.
-func sameNodeConfig(a, b nodeConfig) bool {
-	return a.provider() == b.provider() && a.URL == b.URL && a.Token == b.Token && a.AccessCookie == b.AccessCookie && a.AccessCookieFile == b.AccessCookieFile && a.Region == b.Region && a.Disabled == b.Disabled && a.quotaGroup() == b.quotaGroup() && a.rates() == b.rates()
-}
-func (p *provider) saveSettings(s runtimeSettings) error {
-	p.settingsMu.Lock()
-	defer p.settingsMu.Unlock()
-	current := p.config()
+func (a *agent) saveSettings(s runtimeSettings) error {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	current := a.config()
 	if s.Password == "" {
 		s.Password = current.Password
 	}
 	if s.ManagementToken == "" {
 		s.ManagementToken = current.ManagementToken
 	}
-	for i := range s.Nodes {
-		if s.Nodes[i].Token == "" || s.Nodes[i].AccessCookie == "" || s.Nodes[i].AccessCookieFile == "" {
-			for _, old := range current.Nodes {
-				if old.URL == s.Nodes[i].URL {
-					if s.Nodes[i].Token == "" {
-						s.Nodes[i].Token = old.Token
-					}
-					if s.Nodes[i].AccessCookie == "" {
-						s.Nodes[i].AccessCookie = old.AccessCookie
-					}
-					if s.Nodes[i].AccessCookieFile == "" {
-						s.Nodes[i].AccessCookieFile = old.AccessCookieFile
-					}
-					break
-				}
-			}
-		}
+	if s.Fofa.APIKey == "" {
+		s.Fofa.APIKey = current.Fofa.APIKey
+	}
+	if s.Pool.StatePath == "" {
+		s.Pool.StatePath = current.Pool.StatePath
+	}
+	if s.Fofa.Email == "" {
+		s.Fofa.Email = current.Fofa.Email
 	}
 	if err := validateSettings(s); err != nil {
-		return err
-	}
-	if err := validateNodeTokens(applySettings(current, s)); err != nil {
 		return err
 	}
 	path := current.settingsPath()
@@ -278,39 +318,16 @@ func (p *provider) saveSettings(s runtimeSettings) error {
 	if err != nil {
 		return fmt.Errorf("配置写入失败，原配置保持有效")
 	}
-	next := applySettings(current, s)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	next := withDefaults(applySettings(current, s))
 	if err = os.Rename(file.Name(), path); err != nil {
 		return fmt.Errorf("配置保存失败，原配置保持有效")
 	}
-	nodes := make([]*nodeState, 0, len(s.Nodes))
-	for _, n := range s.Nodes {
-		var retained *nodeState
-		for _, old := range p.nodes {
-			if sameNodeConfig(old.nodeConfig, n) {
-				retained = old
-				break
-			}
-		}
-		if retained == nil {
-			retained = &nodeState{nodeConfig: n}
-		}
-		nodes = append(nodes, retained)
-	}
-	p.nodes = nodes
-	p.meter.mu.Lock()
-	p.meter.limit = s.Budget
-	p.meter.mu.Unlock()
-	p.connections.addSecrets(next)
-	p.configValue.Store(&next)
-	if p.logs != nil {
-		if err := p.logs.configure(next.logOptions()); err != nil {
-			return fmt.Errorf("配置已保存，但日志参数应用失败：%v", err)
-		}
+	if err = a.applyConfig(next); err != nil {
+		return fmt.Errorf("配置已保存，但部分运行参数应用失败：%v", err)
 	}
 	return nil
 }
+
 func validManagementToken(c agentConfig, authorization string) bool {
 	parts := strings.Fields(authorization)
 	return len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && c.ManagementToken != "" && subtle.ConstantTimeCompare([]byte(parts[1]), []byte(c.ManagementToken)) == 1
@@ -331,9 +348,9 @@ func authorizeManagementMutation(w http.ResponseWriter, r *http.Request, csrf st
 	return true
 }
 
-func (p *provider) managementTokenHandler(w http.ResponseWriter, r *http.Request) {
+func (a *agent) managementTokenHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/management-token" && r.Method == http.MethodGet {
-		token := p.config().ManagementToken
+		token := a.config().ManagementToken
 		json.NewEncoder(w).Encode(map[string]any{"management_token": token, "management_token_set": token != ""})
 		return
 	}
@@ -342,39 +359,40 @@ func (p *provider) managementTokenHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !authorizeManagementMutation(w, r, p.csrf) {
+	if !authorizeManagementMutation(w, r, a.csrf) {
 		return
 	}
-	s := settingsFrom(p.config())
+	s := settingsFrom(a.config())
 	s.ManagementToken = newCSRF()
-	if err := p.saveSettings(s); err != nil {
+	if err := a.saveSettings(s); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]any{"management_token": s.ManagementToken, "management_token_set": true, "reset": true})
 }
 
-func (p *provider) settingsHandler(w http.ResponseWriter, r *http.Request) {
+func (a *agent) settingsHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
-		c := p.config()
+		c := a.config()
 		s := settingsFrom(c)
 		s.Password = ""
-		// The management key is fetched only by /api/management-token so that
-		// loading the settings page never exposes the plaintext.
+		// The management and FOFA keys are fetched only by their dedicated
+		// endpoints; loading the settings page never exposes plaintext secrets.
 		s.ManagementToken = ""
-		s.Nodes = append([]nodeConfig{}, s.Nodes...)
-		for i := range s.Nodes {
-			s.Nodes[i].Token = ""
-			s.Nodes[i].AccessCookie = ""
-		}
-		json.NewEncoder(w).Encode(map[string]any{"settings": s, "csrf_token": p.csrf, "password_set": true, "management_token_set": c.ManagementToken != "", "note": "保存即时生效；已有 TCP 连接保持不变。Cloudflare 限额仅统计本入口，不代表账号剩余额度。"})
+		s.Fofa.APIKey = ""
+		json.NewEncoder(w).Encode(map[string]any{
+			"settings": s, "csrf_token": a.csrf, "password_set": true,
+			"management_token_set": c.ManagementToken != "",
+			"fofa_api_key_set":     c.Fofa.APIKey != "",
+			"note":                 "保存即时生效；已有 TCP 连接保持原上游。FOFA Key 留空表示保留现有值。",
+		})
 		return
 	}
 	if r.Method != "POST" {
 		http.Error(w, "Method not allowed", 405)
 		return
 	}
-	if !authorizeManagementMutation(w, r, p.csrf) {
+	if !authorizeManagementMutation(w, r, a.csrf) {
 		return
 	}
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
@@ -382,7 +400,7 @@ func (p *provider) settingsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var s runtimeSettings
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 128*1024))
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 256*1024))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&s) != nil {
 		http.Error(w, "配置 JSON 无效", 400)
@@ -393,14 +411,15 @@ func (p *provider) settingsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "配置 JSON 无效", 400)
 		return
 	}
-	previous := p.config()
-	if err := p.saveSettings(s); err != nil {
+	previous := a.config()
+	if err := a.saveSettings(s); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	current := p.config()
+	current := a.config()
 	json.NewEncoder(w).Encode(map[string]any{"saved": true, "reauthenticate": previous.User != current.User || previous.Password != current.Password})
 }
+
 func newCSRF() string {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {

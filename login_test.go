@@ -72,7 +72,7 @@ func TestDashboardSessionLifecycle(t *testing.T) {
 func TestOpaqueOriginLoginRequiresOneTimeCSRFToken(t *testing.T) {
 	c, p := setupTest(t)
 	h := dashboardHandler(c, p)
-	get := httptest.NewRequest(http.MethodGet, "http://192.168.200.235:8081/login", nil)
+	get := httptest.NewRequest(http.MethodGet, "http://console.example:8081/login", nil)
 	page := httptest.NewRecorder()
 	h.ServeHTTP(page, get)
 	match := regexp.MustCompile(`name="csrf_token" value="([0-9a-f]{64})"`).FindStringSubmatch(page.Body.String())
@@ -81,7 +81,7 @@ func TestOpaqueOriginLoginRequiresOneTimeCSRFToken(t *testing.T) {
 	}
 	form := url.Values{"username": {c.User}, "password": {c.Password}, "csrf_token": {match[1]}}.Encode()
 	post := func(body string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "http://192.168.200.235:8081/login", strings.NewReader(body))
+		r := httptest.NewRequest(http.MethodPost, "http://console.example:8081/login", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.Header.Set("Origin", "null")
 		w := httptest.NewRecorder()

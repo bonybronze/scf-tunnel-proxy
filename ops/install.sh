@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generic systemd installation/upgrade. Preserves ledgers and rolls back service files on failure.
+# Generic systemd installation/upgrade. Preserves pool state and rolls back service files on failure.
 set -euo pipefail
 if [[ ${EUID} -ne 0 || $# -ne 2 ]]; then
   echo 'Usage: sudo bash ops/install.sh BINARY AGENT_CONFIG' >&2
@@ -16,8 +16,6 @@ data=Path(sys.argv[2]).read_bytes()[:20]
 if machine is None or len(data)<20 or data[:4]!=b'\x7fELF' or data[4]!=2 or int.from_bytes(data[18:20],'little')!=machine:
     raise SystemExit('Use a Linux amd64/arm64 binary matching this server')
 c=json.load(open(sys.argv[1]))
-if c.get('ledger_path')!='/var/lib/scf-tunnel-proxy/usage.json':
-    raise SystemExit('Generic installer requires /var/lib/scf-tunnel-proxy/usage.json; see existing-deployment docs')
 if c.get('settings_path','/var/lib/scf-tunnel-proxy/settings.json')!='/var/lib/scf-tunnel-proxy/settings.json':
     raise SystemExit('Generic installer requires settings inside /var/lib/scf-tunnel-proxy')
 if c.get('dashboard_addr','').rsplit(':',1)[0] not in ('127.0.0.1','localhost','[::1]'):
@@ -51,14 +49,14 @@ rollback() {
   systemctl daemon-reload
   if $WAS_ACTIVE; then systemctl start scf-tunnel-proxy; fi
   if $TIMER_ACTIVE; then systemctl start scf-tunnel-proxy-watchdog.timer; fi
-  echo "Upgrade failed. Previous service files restored; usage ledgers were not rolled back. Backup: $BACKUP_DIR" >&2
+  echo "Upgrade failed. Previous service files restored; proxy pool state was not rolled back. Backup: $BACKUP_DIR" >&2
   exit "$status"
 }
 trap rollback ERR
 # Stop the checker itself as well as the timer before touching the process or files.
 systemctl stop scf-tunnel-proxy-watchdog.timer scf-tunnel-proxy-watchdog.service 2>/dev/null || true
 systemctl stop scf-tunnel-proxy 2>/dev/null || true
-# A stopped process gives a consistent private data snapshot. Never auto-restore usage ledgers.
+# A stopped process gives a consistent private data snapshot. Never auto-restore pool state on failure.
 (umask 077; tar -czf "$BACKUP_DIR/data.tar.gz" -C /var/lib scf-tunnel-proxy)
 install -m 755 "$BINARY" /opt/scf-tunnel-proxy/.binary-new
 mv /opt/scf-tunnel-proxy/.binary-new /opt/scf-tunnel-proxy/scf-tunnel
@@ -89,7 +87,7 @@ systemctl daemon-reload
 systemctl start scf-tunnel-proxy
 HEALTHY=false
 for attempt in {1..20}; do
-  if python3 /opt/scf-tunnel-proxy/local_health.py >/dev/null 2>&1; then HEALTHY=true; break; fi
+  if python3 /opt/scf-tunnel-proxy/local_health.py --config /etc/scf-tunnel-proxy/agent.json >/dev/null 2>&1; then HEALTHY=true; break; fi
   sleep 0.5
 done
 $HEALTHY
@@ -97,4 +95,4 @@ systemctl enable scf-tunnel-proxy
 systemctl enable --now scf-tunnel-proxy-watchdog.timer
 trap - ERR
 printf 'CloudProxy installed; authenticated local check passed. Backup: %s\n' "$BACKUP_DIR"
-printf 'Upstream forwarding still requires an authenticated TCP/TLS test. No firewall rules were changed.\n'
+printf 'Pool readiness still requires FOFA credentials plus a real SOCKS5/TLS test. No firewall rules were changed.\n'

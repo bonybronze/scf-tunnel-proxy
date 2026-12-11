@@ -23,7 +23,6 @@ func buildVersion() string {
 	return version
 }
 func main() {
-	node := flag.Bool("node", false, "run a compatible WebSocket/TCP node")
 	config := flag.String("config", "/etc/scf-tunnel-proxy/agent.json", "agent config")
 	check := flag.Bool("check", false, "validate effective configuration without contacting upstreams or writing data")
 	showVersion := flag.Bool("version", false, "show cloudproxy build version")
@@ -38,8 +37,6 @@ func main() {
 		if err == nil {
 			fmt.Println("Configuration valid. No upstream connections or data changes were made.")
 		}
-	} else if *node {
-		err = runNode()
 	} else {
 		err = runAgent(*config)
 	}

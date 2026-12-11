@@ -1,5 +1,5 @@
 [Unit]
-Description=CloudProxy entry (HTTP CONNECT and SOCKS5)
+Description=CloudProxy SOCKS5 pool entry (FOFA upstreams)
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
