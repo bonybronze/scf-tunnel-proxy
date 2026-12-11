@@ -40,7 +40,17 @@ func TestParseFofaResultShapes(t *testing.T) {
 	}
 }
 
+func fastFofaPaging(t *testing.T) {
+	t.Helper()
+	page, retry := fofaPageDelay, fofaRetryDelay
+	fofaPageDelay, fofaRetryDelay = 0, 0
+	t.Cleanup(func() {
+		fofaPageDelay, fofaRetryDelay = page, retry
+	})
+}
+
 func TestFofaSearchPaginationHeadersAndDedupe(t *testing.T) {
+	fastFofaPaging(t)
 	const query = `protocol="socks5" && country="CN"`
 	var requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -88,6 +98,72 @@ func TestFofaSearchPaginationHeadersAndDedupe(t *testing.T) {
 	}
 	if results[0].Host != "1.2.3.4" || results[1].Host != "5.6.7.8" {
 		t.Fatalf("unexpected results %+v", results)
+	}
+}
+
+func TestFofaKeepsPartialResultsWhenALaterPageFails(t *testing.T) {
+	fastFofaPaging(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"error": false,
+				"results": []any{
+					[]string{"1.2.3.4", "1080", "CN", "2026-01-01 00:00:00"},
+					[]string{"5.6.7.8", "1081", "CN", "2026-01-01 00:00:00"},
+				},
+			})
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	results, pages, err := f.search(context.Background(), fofaConfig{
+		BaseURL: server.URL, Email: "user@example.com", APIKey: "secret-key", Query: `protocol="socks5"`,
+		PageSize: 2, MaxPages: 5, MaxResults: 10,
+	})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected HTTP 500, got %v", err)
+	}
+	if pages != 1 || len(results) != 2 {
+		t.Fatalf("partial results lost: pages=%d results=%d", pages, len(results))
+	}
+}
+
+func TestFofaRetriesOneRateLimit(t *testing.T) {
+	fastFofaPaging(t)
+	var pageTwo atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"error": false,
+				"results": []any{
+					[]string{"1.2.3.4", "1080", "CN", "2026-01-01 00:00:00"},
+					[]string{"5.6.7.8", "1081", "CN", "2026-01-01 00:00:00"},
+				},
+			})
+			return
+		}
+		if pageTwo.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"error":   false,
+			"results": []any{[]string{"9.9.9.9", "1082", "CN", "2026-01-01 00:00:00"}},
+		})
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	results, pages, err := f.search(context.Background(), fofaConfig{
+		BaseURL: server.URL, Email: "user@example.com", APIKey: "secret-key", Query: `protocol="socks5"`,
+		PageSize: 2, MaxPages: 5, MaxResults: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages != 2 || len(results) != 3 || pageTwo.Load() != 2 {
+		t.Fatalf("pages=%d results=%d pageTwoRequests=%d", pages, len(results), pageTwo.Load())
 	}
 }
 

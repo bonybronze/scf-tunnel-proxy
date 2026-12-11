@@ -722,11 +722,6 @@ func (a *agent) runScrape(cfg agentConfig) {
 	ctx, cancel := context.WithTimeout(a.stopCtx, time.Duration(cfg.Fofa.TimeoutSeconds)*time.Second)
 	defer cancel()
 	results, pages, err := a.fofa.search(ctx, cfg.Fofa)
-	if err != nil {
-		a.fofa.finish(err, 0, 0, 0, 0, pages)
-		log.Printf("fofa_scrape_failed error=%q", err)
-		return
-	}
 	now := time.Now()
 	added, duplicate, rejected := 0, 0, 0
 	for _, item := range results {
@@ -738,6 +733,17 @@ func (a *agent) runScrape(cfg agentConfig) {
 		default:
 			rejected++
 		}
+	}
+	if err != nil {
+		// Keep candidates from pages that already succeeded; a later page can
+		// fail without throwing away useful pool entries.
+		a.fofa.finish(err, len(results), added, duplicate, rejected, pages)
+		log.Printf("fofa_scrape_partial error=%q total=%d added=%d duplicate=%d rejected=%d pages=%d pool=%d",
+			err, len(results), added, duplicate, rejected, pages, a.pool.count())
+		if len(results) > 0 && a.pool.summary(now).BelowTarget {
+			a.pool.forceCheckAll()
+		}
+		return
 	}
 	a.fofa.finish(nil, len(results), added, duplicate, rejected, pages)
 	log.Printf("fofa_scrape_ok total=%d added=%d duplicate=%d rejected=%d pages=%d pool=%d",

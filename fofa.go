@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,17 @@ import (
 	"sync"
 	"time"
 )
+
+var (
+	fofaPageDelay  = 1500 * time.Millisecond
+	fofaRetryDelay = 3 * time.Second
+)
+
+type fofaHTTPError struct{ Status int }
+
+func (e *fofaHTTPError) Error() string {
+	return fmt.Sprintf("FOFA API 返回 HTTP %d；请检查账号权限、API Key 或查询额度", e.Status)
+}
 
 type fofaResult struct {
 	Host       string
@@ -139,9 +151,23 @@ func (f *fofaClient) search(ctx context.Context, cfg fofaConfig) ([]fofaResult, 
 	}
 	pages := 0
 	for page := 1; page <= cfg.MaxPages && len(out) < cfg.MaxResults; page++ {
+		if page > 1 && !waitContext(ctx, fofaPageDelay) {
+			return out, pages, ctx.Err()
+		}
 		results, err := f.searchPage(ctx, base, cfg, page)
 		if err != nil {
-			return out, pages, err
+			var httpErr *fofaHTTPError
+			if errors.As(err, &httpErr) && httpErr.Status == http.StatusTooManyRequests {
+				// FOFA rate-limits rapid paging. Retry once so a transient 429
+				// does not discard candidates from pages that already succeeded.
+				if !waitContext(ctx, fofaRetryDelay) {
+					return out, pages, err
+				}
+				results, err = f.searchPage(ctx, base, cfg, page)
+			}
+			if err != nil {
+				return out, pages, err
+			}
 		}
 		pages = page
 		if len(results) == 0 {
@@ -172,6 +198,17 @@ func (f *fofaClient) search(ctx context.Context, cfg fofaConfig) ([]fofaResult, 
 	return out, pages, nil
 }
 
+func waitContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (f *fofaClient) searchPage(ctx context.Context, base *url.URL, cfg fofaConfig, page int) ([]fofaResult, error) {
 	query := base.Query()
 	query.Set("email", cfg.Email)
@@ -198,7 +235,7 @@ func (f *fofaClient) searchPage(ctx context.Context, base *url.URL, cfg fofaConf
 		return nil, fmt.Errorf("读取 FOFA 响应失败：%s", sanitizeFofaError(err, cfg))
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("FOFA API 返回 HTTP %d；请检查账号权限、API Key 或查询额度", response.StatusCode)
+		return nil, &fofaHTTPError{Status: response.StatusCode}
 	}
 	var payload fofaResponse
 	if err := json.Unmarshal(body, &payload); err != nil {
