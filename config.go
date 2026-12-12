@@ -12,6 +12,11 @@ import (
 	"strings"
 )
 
+type nginxConfig struct {
+	User     string `json:"user"`
+	Password string `json:"password,omitempty"`
+}
+
 // poolSettings controls the local proxy pool. The pool is filled by FOFA and
 // has no cloud-provider quota or cost dimension.
 type poolSettings struct {
@@ -84,13 +89,18 @@ type agentConfig struct {
 
 	UpstreamNetwork string `json:"upstream_network,omitempty"`
 
-	SOCKS           string `json:"socks_addr"`
-	Dashboard       string `json:"dashboard_addr"`
-	User            string `json:"user"`
-	Password        string `json:"password"`
+	SOCKS          string      `json:"socks_addr"`
+	Dashboard      string      `json:"dashboard_addr"`
+	User           string      `json:"user"`
+	Password       string      `json:"password"`
+	SOCKS5User     string      `json:"socks5_user"`
+	SOCKS5Password string      `json:"socks5_password,omitempty"`
+	Nginx          nginxConfig `json:"nginx"`
+	MaxConnections int         `json:"max_connections"`
+	MaxPerClient   int         `json:"max_per_client"`
+	// Legacy management_token remains accepted for configuration migration but
+	// no longer enables any API or authentication path.
 	ManagementToken string `json:"management_token,omitempty"`
-	MaxConnections  int    `json:"max_connections"`
-	MaxPerClient    int    `json:"max_per_client"`
 
 	Pool   poolSettings `json:"pool"`
 	Fofa   fofaConfig   `json:"fofa"`
@@ -135,6 +145,10 @@ func (c agentConfig) poolPath() string {
 	return filepath.Join(c.dataDir(), "pool.json")
 }
 
+func (c agentConfig) nginxAuthPath() string {
+	return filepath.Join(c.dataDir(), "nginx.htpasswd")
+}
+
 func (c agentConfig) staleAfter() int {
 	seconds := c.Health.IntervalSeconds * 2
 	if seconds < 300 {
@@ -155,6 +169,15 @@ func withDefaults(c agentConfig) agentConfig {
 	}
 	if c.MaxPerClient == 0 {
 		c.MaxPerClient = 16
+	}
+	if c.SOCKS5User == "" {
+		c.SOCKS5User = c.User
+	}
+	if c.SOCKS5Password == "" {
+		c.SOCKS5Password = c.Password
+	}
+	if c.Nginx.User == "" {
+		c.Nginx.User = "admin"
 	}
 	if c.Pool.MaxSize == 0 {
 		c.Pool.MaxSize = 5000

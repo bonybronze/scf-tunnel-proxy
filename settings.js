@@ -21,7 +21,7 @@
   else if(paused){field('live').textContent='已暂停 · 保留当前数据';field('live').className='status paused'}
   else update();
  }
- const sections={Account:'账户与认证',Fofa:'FOFA 抓取',Pool:'代理池与健康',Targets:'目标范围',Logs:'日志与网络'};
+ const sections={Account:'账户与认证',Fofa:'FOFA 抓取',Pool:'代理池与健康',Canary:'金丝雀目标',Targets:'目标范围',Logs:'日志与网络'};
  function section(name){for(const key of Object.keys(sections)){field('settings'+key).hidden=key!==name;field('tab'+key).setAttribute('aria-pressed',String(key===name))}}
  for(const key of Object.keys(sections))field('tab'+key).onclick=()=>section(key);
  field('settingsForm').noValidate=true;
@@ -37,6 +37,9 @@
   try{
    const result=await json('/api/settings');csrf=result.csrf_token;const s=result.settings;
    field('configUser').value=s.user;field('configPassword').value='';
+   field('configSocksUser').value=s.socks5_user;field('configSocksPassword').value='';field('configNginxUser').value=(s.nginx||{}).user||'admin';field('configNginxPassword').value='';
+   field('nginxPasswordStatus').textContent=result.nginx_password_set?'已保存 bcrypt 凭据；新密码留空表示保留。':'尚未在应用管理路径找到 Nginx 凭据，请设置新密码。';
+   field('socks5PasswordStatus').textContent=result.socks5_password_set?'连接串只在点击查看时读取，不会自动加载明文。':'尚未设置 SOCKS5 密码。';field('copySocks5URL').disabled=true;
    const pool=s.pool||{};statePath=pool.state_path||'';
    field('configPoolMaxSize').value=pool.max_size;field('configPoolMinHealthy').value=pool.min_healthy;field('configPoolMaxPerProxy').value=pool.max_per_proxy;field('configPoolSelection').value=pool.selection||'weighted';field('configPoolClientRotation').value=pool.client_rotation||'per_client';
    const fofa=s.fofa||{};baseURL=fofa.base_url||'https://fofa.info';
@@ -57,15 +60,10 @@
   finally{loading=false;field('saveSettings').disabled=!loaded;field('settingsFields').disabled=!loaded}
  }
  field('reloadSettings').onclick=()=>{if(!dirty||window.confirm('重新读取会丢弃尚未保存的修改，是否继续？'))load()};
- // The management Key is independent of the login password. The plaintext is
- // only requested on demand so opening the settings page does not expose it.
- const tokenInput=field('managementToken');
- async function loadManagementToken(){
-  try{const result=await json('/api/management-token');tokenInput.value=result.management_token||'';tokenInput.type='text';field('copyManagementToken').disabled=!result.management_token;field('managementTokenStatus').textContent=result.management_token_set?'已加载当前 Key。请像密码一样保管。':'尚未生成 Key；点击“生成 / 重设”创建一个。'}catch(e){field('managementTokenStatus').textContent='读取 Key 失败：'+e.message}
- }
- field('showManagementToken').onclick=()=>{if(loading)return;loadManagementToken()};
- field('copyManagementToken').onclick=async()=>{if(!tokenInput.value){field('managementTokenStatus').textContent='请先查看 Key，再复制。';return}try{await navigator.clipboard.writeText(tokenInput.value);field('managementTokenStatus').textContent='已复制到剪贴板。'}catch(e){tokenInput.type='text';tokenInput.select();let copied=false;try{copied=document.execCommand('copy')}catch{}field('managementTokenStatus').textContent=copied?'已复制到剪贴板。':'无法自动复制，请手动复制已选中的文本。'}};
- field('resetManagementToken').onclick=async()=>{if(!csrf){field('managementTokenStatus').textContent='请先等待配置加载完成。';return}if(!window.confirm('重设后旧 Key 立即失效，所有使用旧 Key 的调用会被拒绝。是否继续？'))return;field('resetManagementToken').disabled=true;try{const response=await fetch(new URL('/api/management-token/reset',location.origin),{method:'POST',headers:{'X-CSRF-Token':csrf},credentials:'same-origin'});if(!response.ok)throw Error(await response.text());const result=await response.json();tokenInput.value=result.management_token;tokenInput.type='text';field('copyManagementToken').disabled=false;field('managementTokenStatus').textContent='已生成新 Key，旧 Key 已失效。'}catch(e){field('managementTokenStatus').textContent='重设失败：'+e.message}finally{field('resetManagementToken').disabled=false}};
+ // The SOCKS5 URL contains plaintext credentials and is loaded only on demand.
+ const socksInput=field('socks5URL');
+ field('showSocks5URL').onclick=async()=>{if(loading)return;try{const result=await json('/api/socks5-url');socksInput.value=result.socks5_url||'';socksInput.type='text';field('copySocks5URL').disabled=!socksInput.value;field('socks5PasswordStatus').textContent='已加载完整连接串。请像密码一样保管。'}catch(e){field('socks5PasswordStatus').textContent='读取连接串失败：'+e.message}};
+ field('copySocks5URL').onclick=async()=>{if(!socksInput.value)return;try{await navigator.clipboard.writeText(socksInput.value);field('socks5PasswordStatus').textContent='连接串已复制到剪贴板。'}catch(e){socksInput.type='text';socksInput.select();let copied=false;try{copied=document.execCommand('copy')}catch{}field('socks5PasswordStatus').textContent=copied?'连接串已复制。':'无法自动复制，请手动复制已选中的连接串。'}};
  field('settingsForm').onsubmit=async event=>{
   event.preventDefault();if(!loaded||saving)return;
   const invalid=field('settingsForm').querySelector('input:invalid, select:invalid, textarea:invalid');
@@ -75,6 +73,8 @@
    const ports=field('configPorts').value.trim();
    const payload={
     user:text('configUser'),password:field('configPassword').value,
+    socks5_user:text('configSocksUser'),socks5_password:field('configSocksPassword').value,
+    nginx:{user:text('configNginxUser'),password:field('configNginxPassword').value},
     logging:{enabled:field('configLogEnabled').checked,max_file_mb:number('configLogMB'),backups:number('configLogBackups')},
     upstream_network:field('configNodeNetwork').value,
     target_allow:lines(field('configAllow').value),target_deny:lines(field('configDeny').value),
@@ -84,8 +84,8 @@
     health:{disabled:field('configHealthDisabled').checked,interval_seconds:number('configHealthInterval'),timeout_seconds:number('configHealthTimeout'),concurrency:number('configHealthConcurrency'),canaries:lines(field('configHealthCanaries').value),failure_threshold:number('configHealthFailureThreshold'),cooldown_seconds:number('configHealthCooldown'),max_backoff_seconds:number('configHealthMaxBackoff'),evict_after_failures:number('configHealthEvictFailures'),evict_after_hours:number('configHealthEvictHours')}
    };
    const response=await fetch(new URL('/api/settings',location.origin),{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},credentials:'same-origin',body:JSON.stringify(payload)});
-   if(!response.ok)throw Error(await response.text());const result=await response.json();field('configPassword').value='';field('configFofaKey').value='';
-   setDirty(false);field('saveStatus').textContent=result.reauthenticate?'已保存。账号已变化，请刷新页面，用新账号密码重新登录。':'已保存并即时生效。已有连接保持原状态，新连接使用新配置。';if(result.reauthenticate){paused=true;loaded=false}
+   if(!response.ok)throw Error(await response.text());const result=await response.json();field('configPassword').value='';field('configSocksPassword').value='';field('configNginxPassword').value='';field('configFofaKey').value='';socksInput.value='';socksInput.type='password';field('copySocks5URL').disabled=true;
+   setDirty(false);const messages=['已保存并即时生效。已有连接保持原状态，新连接使用新配置。'];if(result.nginx_reauthenticate)messages.push('Nginx 凭据已更新，浏览器下一次请求需要使用新账号。');if(result.reauthenticate)messages.push('控制台账号已变化，请刷新页面重新登录。');field('saveStatus').textContent=messages.join(' ');if(result.reauthenticate){paused=true;loaded=false}
   }catch(e){field('saveStatus').textContent='保存失败：'+e.message}finally{saving=false;button.disabled=!loaded;field('settingsFields').disabled=!loaded}
  };
 })();

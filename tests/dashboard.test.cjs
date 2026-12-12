@@ -52,7 +52,7 @@ test('pool table shows every proxy field and paginates the complete result set',
  assert.equal(get('poolCount').textContent,'225');assert.doesNotMatch(get('poolCount').textContent,/\//);
  assert.match(get('poolCountDetail').textContent,/220.*5000.*100/);assert.equal(get('poolRange').textContent,'显示 51–100 条 · 共 5000 条');assert.equal(get('poolPageTotal').textContent,'/ 100 页');assert.equal(get('poolQuality').children.length,4);assert.equal(get('poolStateBreakdown').children.length,9);
  assert.equal(get('nodes').children.length,50);const cells=get('nodes').children[0].children;
- assert.equal(cells[0].textContent,'51');assert.equal(cells[1].textContent,proxy.id);assert.equal(cells[3].textContent,'CN');assert.equal(cells[4].textContent,'fofa');assert.equal(cells[5].textContent,'探测 88 ms · 首连 35 ms');assert.equal(cells[6].textContent,'4 / 4');assert.equal(cells[7].textContent,'探测 12 / 3 / 2 · 客户端 8 / 1');
+ assert.equal(cells[0].textContent,'51');assert.equal(cells[1].textContent,proxy.id);assert.equal(cells[3].textContent,'CN');assert.equal(cells[4].textContent,'fofa');assert.equal(cells[5].textContent,'探测 88 ms · 首连 35 ms');assert.equal(cells[6].textContent,'4 / 4');assert.equal(cells[7].textContent,'探测 12 / 3 / 2 · 客户端 8 / 1 · 目标失败 0');
  assert.match(cells[2].children[0].textContent,/失败冷却中 · 检查中/);assert.match(cells[9].textContent,/FOFA .* · 发现 /);assert.match(cells[11].textContent,/探测 .* · 客户端 /);
  for(const index of [8,9,10,11,12,13,14])assert.notEqual(cells[index].textContent,'—');
  assert.equal(cells[15].textContent,'upstream');assert.equal(cells[16].textContent,proxy.last_error);assert.equal(cells[17].children.length,3);
@@ -90,8 +90,8 @@ test('settings script initializes and navigation opens the editable page',()=>{
  get('showSettings').onclick();assert.equal(get('monitorView').hidden,true);assert.equal(get('settingsView').hidden,false);assert.equal(get('showSettings').attributes['aria-pressed'],'true');assert.equal(get('saveSettings').disabled,true);
  get('showMonitor').onclick();assert.equal(get('monitorView').hidden,false);assert.equal(get('settingsView').hidden,true);
 });
-const fixture={csrf_token:'test-csrf',fofa_api_key_set:true,management_token_set:true,settings:{
- user:'test-user',password:'',target_allow:['api.example.com'],target_deny:[],target_ports:[443],upstream_network:'auto',
+const fixture={csrf_token:'test-csrf',fofa_api_key_set:true,socks5_password_set:true,nginx_password_set:true,settings:{
+ user:'test-user',password:'',socks5_user:'test-socks',socks5_password:'',nginx:{user:'admin',password:''},target_allow:['api.example.com'],target_deny:[],target_ports:[443],upstream_network:'auto',
  pool:{state_path:'/var/lib/cloudproxypool/pool.json',max_size:5000,min_healthy:100,max_per_proxy:4,selection:'weighted'},
  fofa:{enabled:true,base_url:'https://fofa.info',email:'ops@example.com',query:'protocol="socks5" && banner="Method:No Authentication"',page_size:1000,max_pages:5,max_results:5000,interval_minutes:360,min_refresh_minutes:10,timeout_seconds:20,max_age_days:30},
  health:{disabled:false,interval_seconds:300,timeout_seconds:10,concurrency:32,canaries:['www.cloudflare.com:443','example.com:443'],failure_threshold:2,cooldown_seconds:300,max_backoff_seconds:3600,evict_after_failures:12,evict_after_hours:168},
@@ -109,31 +109,28 @@ test('configuration loads, keeps edits across views and posts the FOFA pool sche
  assert.equal(payload.pool.max_size,4000);assert.equal(payload.pool.state_path,'/var/lib/cloudproxypool/pool.json');assert.equal(payload.pool.selection,'weighted');assert.equal(payload.pool.client_rotation,'per_client');
  assert.equal(payload.fofa.email,'ops@example.com');assert.equal(payload.fofa.query,'protocol="socks5" && banner="Method:No Authentication"');assert.equal(payload.fofa.api_key,'');
  assert.deepEqual(payload.health.canaries,['www.cloudflare.com:443','example.com:443']);assert.equal(payload.health.concurrency,32);
- assert.deepEqual(payload.target_allow,['api.example.com']);assert.deepEqual(payload.target_ports,[443]);assert.equal(payload.management_token,undefined);
+ assert.deepEqual(payload.target_allow,['api.example.com']);assert.deepEqual(payload.target_ports,[443]);assert.equal(payload.socks5_user,'test-socks');assert.equal(payload.socks5_password,'');assert.deepEqual(payload.nginx,{user:'admin',password:''});assert.equal(payload.management_token,undefined);
  assert.equal(get('settingsFields').disabled,false);assert.match(get('saveStatus').textContent,/已保存/);
 });
-test('management key is loaded on demand, copied and reset without touching the login password',async()=>{
+test('SOCKS5 URL is loaded on demand and copied without exposing it during settings load',async()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return true}};ctx.navigator={clipboard:{writeText:async text=>{ctx.copied=text}}};
  ctx.fixture=fixture;
  vm.runInContext('json=async()=>fixture',ctx);vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
  get('showSettings').onclick();await new Promise(resolve=>setImmediate(resolve));
- assert.equal(get('managementToken').value,'');
- ctx.fixture={management_token:'plain-key-value',management_token_set:true};
- get('showManagementToken').onclick();await new Promise(resolve=>setImmediate(resolve));
- assert.equal(get('managementToken').value,'plain-key-value');
- await get('copyManagementToken').onclick();assert.equal(ctx.copied,'plain-key-value');
- let requested=false;ctx.fetch=async(url,options)=>{requested=url.pathname==='/api/management-token/reset';assert.equal(options.headers['X-CSRF-Token'],'test-csrf');return {ok:true,json:async()=>({management_token:'new-key-value',management_token_set:true,reset:true})}};
- await get('resetManagementToken').onclick();
- assert.equal(requested,true);assert.equal(get('managementToken').value,'new-key-value');assert.match(get('managementTokenStatus').textContent,/旧 Key 已失效/);
+ assert.equal(get('socks5URL').value,'');assert.equal(get('copySocks5URL').disabled,true);
+ ctx.fixture={socks5_url:'socks5://user:pass@proxy.example:10801'};
+ get('showSocks5URL').onclick();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(get('socks5URL').value,'socks5://user:pass@proxy.example:10801');assert.equal(get('socks5URL').type,'text');
+ await get('copySocks5URL').onclick();assert.equal(ctx.copied,'socks5://user:pass@proxy.example:10801');assert.match(get('socks5PasswordStatus').textContent,/已复制/);
 });
-test('management key copy falls back to a manual selection when the clipboard is blocked',async()=>{
+test('SOCKS5 URL copy falls back to a manual selection when the clipboard is blocked',async()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
  ctx.navigator={clipboard:{writeText:async()=>{throw new Error('blocked')}}};
  let selected=false;ctx.document.execCommand=command=>command==='copy';
  vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
- const input=get('managementToken');input.value='plain-key-value';input.select=()=>{selected=true};
- await get('copyManagementToken').onclick();
- assert.equal(selected,true);assert.equal(input.type,'text');assert.match(get('managementTokenStatus').textContent,/已复制/);
+ const input=get('socks5URL');input.value='socks5://user:pass@proxy.example:10801';input.select=()=>{selected=true};
+ await get('copySocks5URL').onclick();
+ assert.equal(selected,true);assert.equal(input.type,'text');assert.match(get('socks5PasswordStatus').textContent,/已复制/);
 });
 test('four workspaces and settings shortcuts preserve pause state and active section',()=>{
  const {ctx,get}=page();ctx.window={addEventListener(){},confirm(){return false}};
@@ -143,7 +140,7 @@ test('four workspaces and settings shortcuts preserve pause state and active sec
   for(const other of ['monitorView','connectionsView','nodesView','settingsView'].filter(x=>x!==view))assert.equal(get(other).hidden,true);
  }
  get('manageNodes').onclick();assert.equal(get('settingsView').hidden,false);assert.equal(get('settingsFofa').hidden,false);assert.equal(get('settingsAccount').hidden,true);
- get('tabLogs').onclick();assert.equal(get('settingsLogs').hidden,false);assert.equal(get('settingsFofa').hidden,true);
+ get('tabLogs').onclick();assert.equal(get('settingsLogs').hidden,false);assert.equal(get('settingsFofa').hidden,true);get('tabCanary').onclick();assert.equal(get('settingsCanary').hidden,false);assert.equal(get('settingsLogs').hidden,true);
  vm.runInContext('paused=true',ctx);get('showConnections').onclick();assert.match(get('live').textContent,/已暂停/);assert.equal(get('pause').hidden,false);
 });
 test('save reveals the first invalid field in a hidden settings group without posting',async()=>{
@@ -155,6 +152,12 @@ test('save reveals the first invalid field in a hidden settings group without po
  get('settingsForm').invalidField=invalid;ctx.fetch=async()=>{posted=true};
  await get('settingsForm').onsubmit({preventDefault(){}});
  assert.equal(reported,true);assert.equal(posted,false);assert.equal(get('settingsFofa').hidden,false);assert.equal(get('settingsAccount').hidden,true);assert.equal(get('saveSettings').disabled,false);
+});
+test('recent activity and default target filter exclude pre-authentication probes',()=>{
+ const {ctx,get}=page();const stamp=new Date().toISOString();
+ vm.runInContext('data=[{id:1,started:"'+stamp+'",state:"failed",error:"EOF"},{id:2,started:"'+stamp+'",target:"example.org:443",state:"closed",protocol:"SOCKS5",source:"client",uploaded:1,downloaded:2}];renderRecent();$("state").value="targets";render()',ctx);
+ assert.equal(get('recentActivity').children.length,1);assert.equal(get('rows').children.length,1);
+ get('state').value='all';vm.runInContext('render()',ctx);assert.equal(get('rows').children.length,2);
 });
 test('recent activity is bounded, ordered and opens literal error details',()=>{
  const {ctx,get}=page();ctx.fixture=Array.from({length:10},(_,i)=>({id:i+1,started:new Date(2026,0,1,0,0,i).toISOString(),source:'client',target:'example.org:443',state:'failed',protocol:'SOCKS5',uploaded:0,downloaded:0,error:'raw <script>bad()</script>'}));

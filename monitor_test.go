@@ -270,10 +270,11 @@ func TestSOCKS5ServerRejectsNonConnectCommands(t *testing.T) {
 	if _, err := conn.Read(response); err != nil || response[1] != 7 {
 		t.Fatalf("UDP command reply = %x %v", response, err)
 	}
-	rows := waitConnection(t, a, func(rows []connectionEvent) bool {
-		return len(rows) == 1 && rows[0].Ended != nil
-	})
-	if rows[0].ErrorCategory != "local_policy" {
-		t.Fatalf("category = %q", rows[0].ErrorCategory)
+	rows := a.connections.snapshot()["connections"].([]connectionEvent)
+	if len(rows) != 0 {
+		t.Fatalf("unsupported command polluted connection history: %+v", rows)
+	}
+	if a.ignoredHandshakes.Load() != 1 {
+		t.Fatalf("ignored handshake count = %d", a.ignoredHandshakes.Load())
 	}
 }

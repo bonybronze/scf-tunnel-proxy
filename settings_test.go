@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,10 +44,10 @@ func TestSettingsNeverReturnsSecretsAndPreservesFOFAKey(t *testing.T) {
 			t.Fatalf("settings response leaked %q", secret)
 		}
 	}
-	if !strings.Contains(body, `"fofa_api_key_set":true`) || !strings.Contains(body, `"management_token_set":true`) {
+	if !strings.Contains(body, `"fofa_api_key_set":true`) || !strings.Contains(body, `"socks5_password_set":true`) {
 		t.Fatal("settings response did not report stored secrets")
 	}
-	if strings.Contains(body, `"api_key"`) || strings.Contains(body, `"management_token"`) {
+	if strings.Contains(body, `"api_key"`) || strings.Contains(body, `"management_token"`) || strings.Contains(body, `"socks5_password":"`) {
 		t.Fatal("settings payload contained a secret field")
 	}
 
@@ -113,6 +114,7 @@ func TestSettingsRequireCSRFAndSameOrigin(t *testing.T) {
 func TestSettingsValidationRejectsUnsafeFOFAAndHealth(t *testing.T) {
 	base := settingsFrom(withDefaults(agentConfig{}))
 	base.User, base.Password = "user", "password123"
+	base.SOCKS5User, base.SOCKS5Password = base.User, base.Password
 	base.Pool.StatePath = filepath.Join(t.TempDir(), "pool.json")
 	if err := validateSettings(base); err != nil {
 		t.Fatalf("baseline settings invalid: %v", err)
@@ -148,36 +150,52 @@ func TestSettingsValidationRejectsUnsafeFOFAAndHealth(t *testing.T) {
 	}
 }
 
-func TestManagementTokenResetInvalidatesOldKey(t *testing.T) {
+func TestLegacyManagementKeyNoLongerAuthorizes(t *testing.T) {
 	c, a := setupTest(t)
 	h := dashboardHandler(c, a)
-	old := c.ManagementToken
-	post := httptest.NewRequest("POST", "http://monitor.example/api/management-token/reset", nil)
-	post.SetBasicAuth(c.User, c.Password)
-	post.Header.Set("X-CSRF-Token", a.csrf)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, post)
-	if w.Code != 200 {
-		t.Fatalf("reset = %d: %s", w.Code, w.Body.String())
+	request := httptest.NewRequest("GET", "http://monitor.example/api/stats", nil)
+	request.Header.Set("Authorization", "Bearer "+c.ManagementToken)
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	if response.Code != 401 {
+		t.Fatalf("legacy management Bearer key was accepted: %d", response.Code)
+	}
+	removed := httptest.NewRequest("GET", "http://monitor.example/api/management-token", nil)
+	removed.SetBasicAuth(c.User, c.Password)
+	removedResponse := httptest.NewRecorder()
+	h.ServeHTTP(removedResponse, removed)
+	if removedResponse.Code != 404 {
+		t.Fatalf("management endpoint still exists: %d", removedResponse.Code)
+	}
+}
+
+func TestSOCKS5URLIsOnDemandAndEncoded(t *testing.T) {
+	c, a := setupTest(t)
+	c.SOCKS5User = "socks@example.com"
+	c.SOCKS5Password = "p@ss:word"
+	c.SOCKS = "0.0.0.0:10801"
+	a.configValue.Store(&c)
+	h := dashboardHandler(c, a)
+	request := httptest.NewRequest("GET", "http://monitor.example/api/socks5-url", nil)
+	request.SetBasicAuth(c.User, c.Password)
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatalf("SOCKS5 URL = %d: %s", response.Code, response.Body.String())
 	}
 	var payload struct {
-		Token string `json:"management_token"`
+		URL string `json:"socks5_url"`
 	}
-	if err := json.NewDecoder(w.Body).Decode(&payload); err != nil || payload.Token == "" || payload.Token == old {
-		t.Fatalf("reset token = %+v %v", payload, err)
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
 	}
-	stats := func(token string) int {
-		r := httptest.NewRequest("GET", "http://monitor.example/api/stats", nil)
-		r.Header.Set("Authorization", "Bearer "+token)
-		recorder := httptest.NewRecorder()
-		h.ServeHTTP(recorder, r)
-		return recorder.Code
+	parsed, err := url.Parse(payload.URL)
+	if err != nil || parsed.Scheme != "socks5" || parsed.Host != "monitor.example:10801" {
+		t.Fatalf("invalid SOCKS5 URL %q: %v", payload.URL, err)
 	}
-	if stats(old) != 401 {
-		t.Fatal("old management key still accepted")
-	}
-	if stats(payload.Token) != 200 {
-		t.Fatal("new management key rejected")
+	password, _ := parsed.User.Password()
+	if parsed.User.Username() != c.SOCKS5User || password != c.SOCKS5Password {
+		t.Fatalf("SOCKS5 credentials were not encoded correctly: %q", payload.URL)
 	}
 }
 

@@ -71,7 +71,7 @@ sudo systemctl enable --now scf-tunnel-proxy scf-tunnel-proxy-watchdog.timer
 - `/var/lib/.../pool.json`；
 - 旧二进制和 systemd 文件。
 
-`pool.json` 保存健康历史；恢复空文件会丢失退避和成功计数，但不是配置错误。`settings.json` 含 FOFA Key 和管理 Key，备份权限应为 600，保存在可信位置。
+`pool.json` 保存健康历史；恢复空文件会丢失退避和成功计数，但不是配置错误。`settings.json` 含 FOFA Key 以及控制台/SOCKS5 密码，备份权限应为 600，保存在可信位置。Nginx 明文不写入该文件，独立保存为 `nginx.htpasswd` bcrypt 条目。
 
 恢复时不要让旧进程和新进程同时写同一份 `pool.json`。
 
@@ -89,7 +89,7 @@ sudo systemctl enable --now scf-tunnel-proxy scf-tunnel-proxy-watchdog.timer
 ## 密钥与网络
 
 - FOFA API Key 只放在权限 600 的配置或环境变量中；不会从设置读取接口返回，也不会写入日志。
-- 后台 API 管理 Key 独立于登录密码；重设后旧 Key 立即失效。
+- 三套认证独立配置：Nginx 网关、控制台登录、SOCKS5 客户端。后台 API 管理 Key 已移除，旧 Bearer Key 不再授权。
 - SOCKS5 认证和 HTTP Basic 本身不加密。入口应只对可信内网、VPN 或 SSH 隧道开放。
 - 不要开放 `8081` 到公网；推荐 SSH 端口转发。
 - 公共代理可观察目标域名/端口和明文 HTTP；HTTPS 仍由客户端验证目标证书。

@@ -1,0 +1,30 @@
+[Unit]
+Description=Authenticated SOCKS5 discovery feed (socks5auth)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=socks5auth
+Group=socks5auth
+WorkingDirectory=/opt/socks5auth
+ExecStartPre=/bin/mkdir -p /var/lib/socks5auth/cidr_results
+# The collector is a separate unit; point -input at its run directory.
+ExecStart=/opt/socks5auth/socks5auth -watch \
+  -input /var/lib/socks5auth/cidr_results \
+  -output /var/lib/socks5auth/auth-feed.json \
+  -results /var/lib/socks5auth/results.ndjson \
+  -concurrency 400 \
+  -rate 400
+Restart=on-failure
+RestartSec=15
+StateDirectory=socks5auth
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/socks5auth
+
+[Install]
+WantedBy=multi-user.target

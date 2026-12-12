@@ -33,7 +33,6 @@ type connectionEvent struct {
 	Uploaded      int64               `json:"uploaded"`
 	Downloaded    int64               `json:"downloaded"`
 	Error         string              `json:"error,omitempty"`
-	HTTPStatus    int                 `json:"http_status,omitempty"`
 	Attempts      []connectionAttempt `json:"attempts"`
 }
 
@@ -65,7 +64,7 @@ type connectionRecord struct {
 type connectionContextKey struct{}
 
 func newConnectionLog(c agentConfig) *connectionLog {
-	secrets := []string{c.Password, c.ManagementToken, c.Fofa.APIKey}
+	secrets := []string{c.Password, c.SOCKS5Password, c.Nginx.Password, c.ManagementToken, c.Fofa.APIKey}
 	return &connectionLog{active: make(map[uint64]*connectionEvent), secrets: secrets}
 }
 
@@ -83,7 +82,7 @@ func (l *connectionLog) redact(s string) string {
 func (l *connectionLog) addSecrets(c agentConfig) {
 	l.secretsMu.Lock()
 	defer l.secretsMu.Unlock()
-	for _, value := range []string{c.Password, c.ManagementToken, c.Fofa.APIKey} {
+	for _, value := range []string{c.Password, c.SOCKS5Password, c.Nginx.Password, c.ManagementToken, c.Fofa.APIKey} {
 		if value == "" {
 			continue
 		}
@@ -136,6 +135,17 @@ func (r *connectionRecord) update(fn func(*connectionEvent)) {
 	if r.event.Ended == nil {
 		fn(r.event)
 	}
+}
+
+func (r *connectionRecord) discard() {
+	if r == nil {
+		return
+	}
+	r.log.mu.Lock()
+	defer r.log.mu.Unlock()
+	// Authentication/port probes and malformed requests are not client TCP
+	// sessions. Reclaim their bounded handshake slot without writing history.
+	delete(r.log.active, r.event.ID)
 }
 
 func (r *connectionRecord) target(target, state string) {
@@ -299,8 +309,7 @@ func dashboardHandler(c agentConfig, a *agent) http.Handler {
 	origin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/settings", a.settingsHandler)
-	mux.HandleFunc("/api/management-token", a.managementTokenHandler)
-	mux.HandleFunc("/api/management-token/reset", a.managementTokenHandler)
+	mux.HandleFunc("/api/socks5-url", a.socks5URLHandler)
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(a.stats()) })
 	mux.HandleFunc("/api/pool", func(w http.ResponseWriter, r *http.Request) { a.poolJSON(w, r) })
 	mux.HandleFunc("/api/pool/action", a.poolActionHandler)
@@ -364,7 +373,7 @@ func dashboardHandler(c agentConfig, a *agent) http.Handler {
 			return
 		}
 		user, pass, ok := r.BasicAuth()
-		if !hasSession && !validManagementToken(c, r.Header.Get("Authorization")) && !(ok && validCredentials(c, user, pass)) {
+		if !hasSession && !(ok && validCredentials(c, user, pass)) {
 			if ok {
 				w.Header().Set("WWW-Authenticate", `Basic realm="CloudProxy", charset="UTF-8"`)
 			}
@@ -374,7 +383,7 @@ func dashboardHandler(c agentConfig, a *agent) http.Handler {
 		mutating := r.Method == http.MethodPost
 		if mutating {
 			switch r.URL.Path {
-			case "/api/settings", "/api/management-token/reset", "/api/pool/action", "/api/actions/scrape", "/api/actions/check":
+			case "/api/settings", "/api/pool/action", "/api/actions/scrape", "/api/actions/check":
 			default:
 				w.Header().Set("Allow", "GET")
 				http.Error(w, "Method not allowed", 405)

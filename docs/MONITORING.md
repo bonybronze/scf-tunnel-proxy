@@ -12,7 +12,7 @@ ssh -L 18081:127.0.0.1:8081 your-user@your-server
 
 ## 记录机制
 
-连接在接受客户端 TCP 时创建，因此未完成认证、认证失败和客户端提前断开都可见。记录顺序：
+连接在客户端通过 SOCKS5 认证并提交有效 CONNECT 目标后才进入历史。认证失败、端口探活、无效命令和未提供目标的断开只增加 `authentication_failed` / `ignored_handshakes` 计数，不写入近期活动或连接日志。有效目标的记录顺序：
 
 1. 协商 SOCKS5 用户名/密码；
 2. 读取 CONNECT 目标；
@@ -38,8 +38,7 @@ ssh -L 18081:127.0.0.1:8081 your-user@your-server
 
 | 分类 | 含义 |
 | --- | --- |
-| `authentication` | 客户端未提供正确 SOCKS5 账号密码 |
-| `client_disconnect` | 客户端在提交目标前关闭 |
+| `authentication` / `client_disconnect` | 仅用于兼容旧日志；新认证前探针不再生成连接记录 |
 | `upstream` | 代理握手、认证、协议或超时失败 |
 | `target_connect` | 上游无法连接该目标；不判死代理 |
 | `local_policy` | 私网、25 端口或目标范围拒绝 |
@@ -86,7 +85,7 @@ ssh -L 18081:127.0.0.1:8081 your-user@your-server
 - 来源是入口实际看到的地址，经过 NAT 时可能是网关；无法获取客户端进程名。
 - 目标按客户端提交的域名/IP 记录；不伪造解析结果或出口 IP。
 - 不保存 URL 路径、查询、Cookie、正文或认证头。
-- 已知代理密码、管理 Key、FOFA Key 在页面、日志和接口中脱敏。
+- 已知控制台密码、SOCKS5 密码、Nginx 密码和 FOFA Key 在页面、日志和接口中脱敏。
 - 连接事件写入有界本地日志，可恢复最近记录；可在设置中关闭。详见 [日志](LOGGING.md)。
 - 页面、脚本和样式由本服务同源提供，不依赖 CDN 或外部分析服务。
 

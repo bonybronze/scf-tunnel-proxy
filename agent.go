@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +61,8 @@ type agent struct {
 	rejectedPrivate      atomic.Uint64
 	rejectedLimit        atomic.Uint64
 	rejectedClient       atomic.Uint64
+	ignoredHandshakes    atomic.Uint64
+	authenticationFailed atomic.Uint64
 	noUpstream           atomic.Uint64
 	cachedTargetFailures atomic.Uint64
 
@@ -110,6 +113,7 @@ func newAgent(c agentConfig) (*agent, error) {
 func (a *agent) config() agentConfig { return *a.configValue.Load() }
 
 func (a *agent) applyConfig(next agentConfig) error {
+	previous := a.config()
 	next = withDefaults(next)
 	a.pool.configure(next.Pool, time.Duration(next.staleAfter())*time.Second)
 	a.connections.addSecrets(next)
@@ -119,6 +123,16 @@ func (a *agent) applyConfig(next agentConfig) error {
 		}
 	}
 	a.configValue.Store(&next)
+	if !slices.Equal(previous.Health.Canaries, next.Health.Canaries) {
+		a.healthMu.Lock()
+		a.healthRuntime.LastDirectCanaryAt = nil
+		a.healthRuntime.LastDirectCanaryOK = nil
+		a.healthRuntime.LastDirectCanaryErr = ""
+		a.healthRuntime.DeferUntil = nil
+		a.healthRuntime.DeferReason = ""
+		a.healthMu.Unlock()
+		a.wakeHealth()
+	}
 	return nil
 }
 
@@ -282,7 +296,9 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 
 	tried := make(map[string]bool)
 	dialAttempts := 0
+	targetFailures := 0
 	var last error
+	var lastTargetFailure error
 	for selections := 0; selections < maxDialSelections && dialAttempts < maxDialAttempts; selections++ {
 		selected := a.selectUpstream(clientKey, cfg, tried, time.Now())
 		if selected == nil {
@@ -316,6 +332,8 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 				// its CONNECT reply was inconclusive.
 				a.pool.recordClientTargetFailure(selected.ID, time.Now())
 				a.targets.providerFailed(target, selected.ID)
+				targetFailures++
+				lastTargetFailure = dialErr
 				last = dialErr
 				probeResult = dialErr
 				continue
@@ -371,7 +389,13 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 		a.rejectionLog.Printf("connection_reject reason=no_healthy_upstream target=%q", target)
 		last = fmt.Errorf("no eligible upstream proxies: %s", a.pool.noEligibleReason())
 	}
-	probeResult = last
+	if targetFailures >= 2 {
+		// Independent exits failed for this destination. Back off the target
+		// itself rather than letting repeated connections penalize the whole pool.
+		probeResult = lastTargetFailure
+	} else {
+		probeResult = last
+	}
 	return nil, last
 }
 
@@ -428,12 +452,14 @@ func (a *agent) handleSOCKS(conn net.Conn) {
 	conn.SetDeadline(time.Now().Add(15 * time.Second))
 	cfg := a.config()
 	if err := socks5Negotiate(conn, cfg); err != nil {
-		record.finish(err)
+		record.discard()
+		a.authenticationFailed.Add(1)
 		return
 	}
 	target, err := readSOCKS5Request(conn)
 	if err != nil {
-		record.finish(err)
+		record.discard()
+		a.ignoredHandshakes.Add(1)
 		return
 	}
 	record.target(target, "queued")
@@ -508,7 +534,7 @@ func socks5Negotiate(conn net.Conn, c agentConfig) error {
 	if _, err := io.ReadFull(conn, password); err != nil {
 		return err
 	}
-	expected := []byte(c.User + ":" + c.Password)
+	expected := []byte(c.SOCKS5User + ":" + c.SOCKS5Password)
 	actual := append(append([]byte{}, username...), ':')
 	actual = append(actual, password...)
 	if len(expected) == 0 || subtle.ConstantTimeCompare(expected, actual) != 1 {
@@ -906,6 +932,8 @@ func (a *agent) stats() map[string]any {
 		"failed":                  a.failed.Load(),
 		"rejected_limit":          a.rejectedLimit.Load(),
 		"rejected_client_limit":   a.rejectedClient.Load(),
+		"ignored_handshakes":      a.ignoredHandshakes.Load(),
+		"authentication_failed":   a.authenticationFailed.Load(),
 		"rejected_private":        a.rejectedPrivate.Load(),
 		"rejected_no_upstream":    a.noUpstream.Load(),
 		"cached_target_failures":  a.cachedTargetFailures.Load(),

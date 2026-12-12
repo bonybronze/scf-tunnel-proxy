@@ -153,11 +153,49 @@ func TestSOCKSEndToEndRequiresEntryAuthentication(t *testing.T) {
 	if _, err := io.ReadFull(conn, reply[:]); err != nil || reply != [2]byte{1, 1} {
 		t.Fatal("wrong password was accepted", err)
 	}
-	rows := waitConnection(t, a, func(rows []connectionEvent) bool { return len(rows) == 1 && rows[0].Ended != nil })
-	if rows[0].ErrorCategory != "authentication" {
-		t.Fatalf("category = %q error=%q", rows[0].ErrorCategory, rows[0].Error)
+	rows := a.connections.snapshot()["connections"].([]connectionEvent)
+	if len(rows) != 0 {
+		t.Fatalf("authentication probe polluted connection history: %+v", rows)
+	}
+	if a.authenticationFailed.Load() != 1 {
+		t.Fatalf("authentication failure count = %d", a.authenticationFailed.Load())
 	}
 	_ = c
+}
+
+func TestSOCKS5AuthenticationIsIndependentFromDashboard(t *testing.T) {
+	_, a := setupTest(t)
+	defer a.shutdown()
+	cfg := a.config()
+	cfg.User = "dashboard-user"
+	cfg.Password = "dashboard-password"
+	cfg.SOCKS5User = "socks-user"
+	cfg.SOCKS5Password = "socks-password"
+	authenticate := func(user, password string) ([]byte, error) {
+		server, client := net.Pipe()
+		defer client.Close()
+		done := make(chan error, 1)
+		go func() {
+			defer server.Close()
+			done <- socks5Negotiate(server, cfg)
+		}()
+		_ = client.SetDeadline(time.Now().Add(time.Second))
+		_, _ = client.Write([]byte{5, 1, 2})
+		reply := make([]byte, 2)
+		_, _ = io.ReadFull(client, reply)
+		auth := append([]byte{1, byte(len(user))}, []byte(user)...)
+		auth = append(auth, byte(len(password)))
+		auth = append(auth, []byte(password)...)
+		_, _ = client.Write(auth)
+		_, _ = io.ReadFull(client, reply)
+		return reply, <-done
+	}
+	if reply, err := authenticate(cfg.User, cfg.Password); err == nil || reply[1] != 1 {
+		t.Fatalf("dashboard credentials accepted for SOCKS5: %x %v", reply, err)
+	}
+	if reply, err := authenticate(cfg.SOCKS5User, cfg.SOCKS5Password); err != nil || reply[1] != 0 {
+		t.Fatalf("independent SOCKS5 credentials rejected: %x %v", reply, err)
+	}
 }
 
 func TestRetryHappensBeforeClientSeesSuccess(t *testing.T) {
@@ -270,7 +308,7 @@ func TestProxyPoolRejectsUnsafeTargets(t *testing.T) {
 	if a.rejectedPrivate.Load() != 2 {
 		t.Fatal("port 25 rejection was not counted")
 	}
-	_, err = a.dial(context.Background(), "tcp", "example.com:443")
+	_, err = a.dial(context.Background(), "tcp", "8.8.8.8:443")
 	if err == nil || !strings.Contains(err.Error(), "no eligible upstream") {
 		t.Fatalf("empty pool = %v", err)
 	}
@@ -295,6 +333,40 @@ func TestAuthRequiredUpstreamIsNotSelected(t *testing.T) {
 	}
 }
 
+func TestRepeatedTargetFailureBacksOffTargetNotPool(t *testing.T) {
+	_, a := setupTest(t)
+	defer a.shutdown()
+	firstHost, firstPort, _ := startScriptedProxy(t, 5, 0, 5)
+	secondHost, secondPort, _ := startScriptedProxy(t, 5, 0, 5)
+	addVerifiedProxy(t, a.pool, firstHost, firstPort)
+	addVerifiedProxy(t, a.pool, secondHost, secondPort)
+	_, err := a.dial(context.Background(), "tcp", "example.com:443")
+	var proxyErr *proxyDialError
+	if !errors.As(err, &proxyErr) || proxyErr.Category != proxyCategoryTarget {
+		t.Fatalf("initial target failure = %v", err)
+	}
+	if a.targets.cooling() != 1 {
+		t.Fatal("target itself did not enter backoff after independent proxy failures")
+	}
+	_, err = a.dial(context.Background(), "tcp", "example.com:443")
+	var gateErr *targetGateError
+	if !errors.As(err, &gateErr) {
+		t.Fatalf("cached target backoff was not used: %v", err)
+	}
+	if a.cachedTargetFailures.Load() != 1 {
+		t.Fatalf("cached target failure count = %d", a.cachedTargetFailures.Load())
+	}
+	summary := a.pool.summary(time.Now())
+	if summary.Eligible != 2 || summary.Selectable != 2 {
+		t.Fatalf("target outage marked the pool unavailable: %+v", summary)
+	}
+	for _, view := range a.pool.snapshot(time.Now()) {
+		if view.ClientFailures != 0 || view.ClientTargetFailures != 1 || view.Status != proxyHealthy {
+			t.Fatalf("target failure leaked into global proxy score: %+v", view)
+		}
+	}
+}
+
 func TestTargetFailureDoesNotKillProxy(t *testing.T) {
 	_, a := setupTest(t)
 	defer a.shutdown()
@@ -306,7 +378,7 @@ func TestTargetFailureDoesNotKillProxy(t *testing.T) {
 		t.Fatalf("error = %v", err)
 	}
 	view := a.pool.snapshot(time.Now())[0]
-	if view.ID != id || view.Status != proxyHealthy || view.Failures != 0 {
+	if view.ID != id || view.Status != proxyHealthy || view.Failures != 0 || view.ClientFailures != 0 || view.ClientTargetFailures != 1 {
 		t.Fatalf("target failure marked the proxy dead: %+v", view)
 	}
 	if !a.targets.providerBlocked("example.com:443", id) {

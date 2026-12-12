@@ -22,7 +22,9 @@ type runtimeSettings struct {
 	UpstreamNetwork string       `json:"upstream_network,omitempty"`
 	User            string       `json:"user"`
 	Password        string       `json:"password,omitempty"`
-	ManagementToken string       `json:"management_token,omitempty"`
+	SOCKS5User      string       `json:"socks5_user"`
+	SOCKS5Password  string       `json:"socks5_password,omitempty"`
+	Nginx           nginxConfig  `json:"nginx"`
 	Allow           []string     `json:"target_allow"`
 	Deny            []string     `json:"target_deny"`
 	Ports           []int        `json:"target_ports"`
@@ -38,7 +40,9 @@ func settingsFrom(c agentConfig) runtimeSettings {
 		UpstreamNetwork: c.UpstreamNetwork,
 		User:            c.User,
 		Password:        c.Password,
-		ManagementToken: c.ManagementToken,
+		SOCKS5User:      c.SOCKS5User,
+		SOCKS5Password:  c.SOCKS5Password,
+		Nginx:           c.Nginx,
 		Allow:           c.TargetAllow,
 		Deny:            c.TargetDeny,
 		Ports:           c.TargetPorts,
@@ -57,7 +61,9 @@ func applySettings(c agentConfig, s runtimeSettings) agentConfig {
 	}
 	c.User = s.User
 	c.Password = s.Password
-	c.ManagementToken = s.ManagementToken
+	c.SOCKS5User = s.SOCKS5User
+	c.SOCKS5Password = s.SOCKS5Password
+	c.Nginx = s.Nginx
 	c.TargetAllow = s.Allow
 	c.TargetDeny = s.Deny
 	c.TargetPorts = s.Ports
@@ -100,10 +106,16 @@ func validateSettings(s runtimeSettings) error {
 		return fmt.Errorf("上游网络应为自动、IPv4 或 IPv6")
 	}
 	if strings.TrimSpace(s.User) == "" || len(s.User) > 128 || strings.ContainsAny(s.User, ":\r\n") || len(s.Password) < 8 || len(s.Password) > 255 {
-		return fmt.Errorf("账号不能为空且不能含冒号；密码需为 8–255 字节")
+		return fmt.Errorf("控制台账号不能为空且不能含冒号；密码需为 8–255 字节")
 	}
-	if s.ManagementToken != "" && (len(s.ManagementToken) < 32 || len(s.ManagementToken) > 256 || strings.ContainsAny(s.ManagementToken, " \t\r\n\x00")) {
-		return fmt.Errorf("后台管理 Key 需为 32–256 字节且不能包含空白字符")
+	if strings.TrimSpace(s.SOCKS5User) == "" || len(s.SOCKS5User) > 128 || strings.ContainsAny(s.SOCKS5User, ":\r\n") || len(s.SOCKS5Password) < 8 || len(s.SOCKS5Password) > 255 {
+		return fmt.Errorf("SOCKS5 账号不能为空且不能含冒号；密码需为 8–255 字节")
+	}
+	if strings.TrimSpace(s.Nginx.User) == "" || len(s.Nginx.User) > 128 || strings.ContainsAny(s.Nginx.User, ":\r\n") || strings.HasPrefix(s.Nginx.User, "-") {
+		return fmt.Errorf("Nginx 网关账号不能为空且不能含冒号或换行")
+	}
+	if s.Nginx.Password != "" && (len(s.Nginx.Password) < 8 || len(s.Nginx.Password) > 255) {
+		return fmt.Errorf("Nginx 网关密码需为 8–255 字节，留空表示保留")
 	}
 	if s.Pool.MaxSize < 1 || s.Pool.MaxSize > 20000 {
 		return fmt.Errorf("代理池容量需为 1–20000")
@@ -283,8 +295,14 @@ func (a *agent) saveSettings(s runtimeSettings) error {
 	if s.Password == "" {
 		s.Password = current.Password
 	}
-	if s.ManagementToken == "" {
-		s.ManagementToken = current.ManagementToken
+	if s.SOCKS5User == "" {
+		s.SOCKS5User = current.SOCKS5User
+	}
+	if s.SOCKS5Password == "" {
+		s.SOCKS5Password = current.SOCKS5Password
+	}
+	if s.Nginx.User == "" {
+		s.Nginx.User = current.Nginx.User
 	}
 	if s.Fofa.APIKey == "" {
 		s.Fofa.APIKey = current.Fofa.APIKey
@@ -298,13 +316,26 @@ func (a *agent) saveSettings(s runtimeSettings) error {
 	if err := validateSettings(s); err != nil {
 		return err
 	}
+	nginxChanged, rollbackNginx, err := prepareNginxUpdate(current, s)
+	if err != nil {
+		return err
+	}
+	// Only the derived bcrypt entry is persisted. The plaintext Nginx password
+	// is never included in settings.json or retained in runtime configuration.
+	s.Nginx.Password = ""
 	path := current.settingsPath()
 	raw, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
+		if nginxChanged {
+			rollbackNginx()
+		}
 		return err
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".settings-")
 	if err != nil {
+		if nginxChanged {
+			rollbackNginx()
+		}
 		return fmt.Errorf("无法保存配置，请检查服务配置目录权限")
 	}
 	defer os.Remove(file.Name())
@@ -319,21 +350,25 @@ func (a *agent) saveSettings(s runtimeSettings) error {
 		err = closeErr
 	}
 	if err != nil {
+		if nginxChanged {
+			rollbackNginx()
+		}
 		return fmt.Errorf("配置写入失败，原配置保持有效")
 	}
 	next := withDefaults(applySettings(current, s))
 	if err = os.Rename(file.Name(), path); err != nil {
+		if nginxChanged {
+			rollbackNginx()
+		}
 		return fmt.Errorf("配置保存失败，原配置保持有效")
 	}
 	if err = a.applyConfig(next); err != nil {
+		if nginxChanged {
+			rollbackNginx()
+		}
 		return fmt.Errorf("配置已保存，但部分运行参数应用失败：%v", err)
 	}
 	return nil
-}
-
-func validManagementToken(c agentConfig, authorization string) bool {
-	parts := strings.Fields(authorization)
-	return len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && c.ManagementToken != "" && subtle.ConstantTimeCompare([]byte(parts[1]), []byte(c.ManagementToken)) == 1
 }
 
 func authorizeManagementMutation(w http.ResponseWriter, r *http.Request, csrf string) bool {
@@ -351,27 +386,24 @@ func authorizeManagementMutation(w http.ResponseWriter, r *http.Request, csrf st
 	return true
 }
 
-func (a *agent) managementTokenHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/api/management-token" && r.Method == http.MethodGet {
-		token := a.config().ManagementToken
-		json.NewEncoder(w).Encode(map[string]any{"management_token": token, "management_token_set": token != ""})
-		return
-	}
-	if r.URL.Path != "/api/management-token/reset" || r.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
+func (a *agent) socks5URLHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !authorizeManagementMutation(w, r, a.csrf) {
+	c := a.config()
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	_, port, err := net.SplitHostPort(c.SOCKS)
+	if err != nil || host == "" {
+		http.Error(w, "无法生成 SOCKS5 地址", http.StatusInternalServerError)
 		return
 	}
-	s := settingsFrom(a.config())
-	s.ManagementToken = newCSRF()
-	if err := a.saveSettings(s); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	json.NewEncoder(w).Encode(map[string]any{"management_token": s.ManagementToken, "management_token_set": true, "reset": true})
+	credentials := url.UserPassword(c.SOCKS5User, c.SOCKS5Password).String()
+	json.NewEncoder(w).Encode(map[string]any{"socks5_url": "socks5://" + credentials + "@" + net.JoinHostPort(host, port)})
 }
 
 func (a *agent) settingsHandler(w http.ResponseWriter, r *http.Request) {
@@ -379,15 +411,17 @@ func (a *agent) settingsHandler(w http.ResponseWriter, r *http.Request) {
 		c := a.config()
 		s := settingsFrom(c)
 		s.Password = ""
-		// The management and FOFA keys are fetched only by their dedicated
-		// endpoints; loading the settings page never exposes plaintext secrets.
-		s.ManagementToken = ""
+		s.SOCKS5Password = ""
+		s.Nginx.Password = ""
+		// Secret values are fetched only by their dedicated on-demand endpoint
+		// or entered as replacements; loading settings never exposes them.
 		s.Fofa.APIKey = ""
 		json.NewEncoder(w).Encode(map[string]any{
 			"settings": s, "csrf_token": a.csrf, "password_set": true,
-			"management_token_set": c.ManagementToken != "",
-			"fofa_api_key_set":     c.Fofa.APIKey != "",
-			"note":                 "保存即时生效；已有 TCP 连接保持原上游。FOFA Key 留空表示保留现有值。",
+			"socks5_password_set": c.SOCKS5Password != "",
+			"nginx_password_set":  nginxPasswordSet(c.nginxAuthPath()),
+			"fofa_api_key_set":    c.Fofa.APIKey != "",
+			"note":                "保存即时生效；已有 TCP 连接保持原上游。密码和 FOFA Key 留空表示保留现有值。",
 		})
 		return
 	}
@@ -415,12 +449,13 @@ func (a *agent) settingsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	previous := a.config()
+	nginxReauthenticate := s.Nginx.Password != "" || s.Nginx.User != previous.Nginx.User
 	if err := a.saveSettings(s); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
 	current := a.config()
-	json.NewEncoder(w).Encode(map[string]any{"saved": true, "reauthenticate": previous.User != current.User || previous.Password != current.Password})
+	json.NewEncoder(w).Encode(map[string]any{"saved": true, "reauthenticate": previous.User != current.User || previous.Password != current.Password, "nginx_reauthenticate": nginxReauthenticate})
 }
 
 func newCSRF() string {

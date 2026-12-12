@@ -2,13 +2,14 @@
 
 登录 `127.0.0.1:8081` 控制台后进入 **设置**。保存前服务端完整校验，配置以权限 600 原子写入 `settings.json` 并立即应用；已有 TCP 连接保持原上游。基础配置中的监听地址、状态文件路径和 `max_connections` 不在页面编辑。
 
-网页读取接口不返回密码、后台管理 Key 或 FOFA API Key 明文。对应输入留空表示保留现有值；新值只在保存时写入。
+网页读取接口不返回控制台密码、SOCKS5 密码、Nginx 密码或 FOFA API Key 明文。对应输入留空表示保留现有值；新值只在保存时写入。
 
-## 账户与认证
+## 三套独立认证
 
-- **代理及页面账号**：同一组账号密码用于 SOCKS5 认证和控制台 HTTP Basic 登录。
-- **新密码**：至少 8 字节；留空保留旧密码。修改后客户端需要更新认证，页面需要重新登录。
-- **后台 API 管理 Key**：独立于登录密码。打开设置不会自动加载明文；点击“查看”才读取，可复制或生成/重设。重设后旧 Key 立即失效。自动化接口使用 `Authorization: Bearer …`。
+- **Nginx 网关账号**：用于第一层 HTTP Basic。新密码通过 `htpasswd` 生成 bcrypt 条目并原子写入 `nginx.htpasswd`（0640）；明文不写入 `settings.json`，读取接口只返回是否已设置。只修改用户名时保留原密码哈希。
+- **控制台账号**：用于第二层登录表单和控制台 Basic 接口。修改后旧会话失效，需要重新登录。
+- **SOCKS5 账号**：用于 `10801` 客户端认证。修改只影响新连接，已有 TCP 连接不中断。点击“查看”才通过 `GET /api/socks5-url` 读取完整连接串，可复制；格式为 `socks5://username:password@host:10801`，特殊字符会 URL 编码。
+- 旧配置没有独立 SOCKS5 字段时会继承原共享账号，保证升级兼容。后台 API 管理 Key 已移除，旧 `management_token` 不再授权，也不再提供读取或重设接口。
 
 ## FOFA 抓取
 
@@ -52,6 +53,10 @@
 | 淘汰前最长未成功 | 168 小时 | 7 天 |
 | TLS 金丝雀 | `www.cloudflare.com:443`、`example.com:443` | 1–8 个公网 `host:port` |
 
+## 金丝雀目标
+
+在独立“金丝雀目标”分组中手工编辑 1–8 个公网 `host:port`，每行一个。默认是 `www.cloudflare.com:443` 和 `example.com:443`。保存后立即使用新目标并清除旧的本地可达性缓存。
+
 健康检查执行完整 SOCKS5 握手、CONNECT 和 TLS 证书校验，不检查出口 IP。入口会先确认至少一个金丝雀可直连；若本机网络整体不可用，任意大小的批次都会推迟，且不计入代理失败。健康失败只影响新连接，不迁移已有连接。客户端 CONNECT 成功不会替代完整 TLS 探测；两类时间、计数和延迟分别展示。
 
 ## 目标范围
@@ -83,7 +88,7 @@
 - `GET /api/pool`：返回池摘要、代理列表和 FOFA 状态。
 - `POST /api/pool/action`：对单个代理执行 `disable`、`enable`、`check`、`delete`，要求 CSRF。
 - `POST /api/actions/scrape` / `POST /api/actions/check`：立即抓取或检查，要求 CSRF。
-- `GET /api/management-token`：按需读取管理 Key；`POST /api/management-token/reset` 重设。
-- `GET /api/stats`、`GET /api/connections`：运行状态与连接记录。
+- `GET /api/socks5-url`：按需读取完整 SOCKS5 连接串；不自动加载，页面可复制。
+- `GET /api/stats`、`GET /api/connections`：运行状态与有效目标连接记录。
 
 `-check` 只读校验基础配置与 `settings.json` 覆盖后的实际配置，不监听端口、不访问 FOFA 或代理。

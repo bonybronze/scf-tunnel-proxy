@@ -3,6 +3,11 @@
   "dashboard_addr": "127.0.0.1:8081",
   "user": "cloudproxy",
   "password": "CHANGE_ME_RANDOM_PROXY_PASSWORD",
+  "socks5_user": "cloudproxy",
+  "socks5_password": "CHANGE_ME_RANDOM_SOCKS5_PASSWORD",
+  "nginx": {
+    "user": "admin"
+  },
   "max_connections": 64,
   "max_per_client": 16,
   "upstream_network": "auto",

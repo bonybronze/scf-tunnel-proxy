@@ -31,3 +31,11 @@ __pycache__/
 
 # Local tooling
 node_modules/
+
+# socks5auth: runtime output contains live credentials and probe journals
+/socks5auth/socks5auth
+/socks5auth/auth-feed.json
+/socks5auth/auth-feed.ndjson
+/socks5auth/results.ndjson
+/socks5auth/cidr_results/
+/socks5auth/state/

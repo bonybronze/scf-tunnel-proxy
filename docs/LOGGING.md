@@ -31,7 +31,7 @@
 
 - 记录来源、目标 `host:port`、上游 ID、时间、状态、流量、尝试和分类错误。
 - 不记录 URL 路径、查询、Cookie、正文或认证头。
-- 已配置的代理密码、后台管理 Key、FOFA API Key 会在日志和页面中替换为 `[redacted]`。
+- 已配置的控制台密码、SOCKS5 密码、Nginx 密码和 FOFA API Key 会在日志和页面中替换为 `[redacted]`。
 - 目标主机和错误文本按纯文本渲染，不会作为 HTML 执行。
 - 来源、目标、时间和流量仍属于敏感连接元数据；不要把真实日志提交到公开仓库。
 
@@ -39,8 +39,7 @@
 
 | 现象 | 先看 | 解释 |
 | --- | --- | --- |
-| 认证失败 | `error_category=authentication` | 客户端未使用正确 SOCKS5 账号密码 |
-| 客户端提前断开 | `client_disconnect` | 尚未提交目标，不算代理故障 |
+| 认证失败 / 客户端提前断开 | `authentication` / `client_disconnect`（旧日志） | 新认证前探针只计数，不写连接历史 |
 | 上游握手失败 | `upstream` | 公共代理不是 SOCKS5、要求认证、超时或断线 |
 | 目标拒绝/超时 | `target_connect` | 该目标 + 该上游失败，代理本身可能仍可用 |
 | 私网/25 端口 | `local_policy` | 本地安全策略拒绝，未访问任何上游 |

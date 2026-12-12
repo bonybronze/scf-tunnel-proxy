@@ -26,31 +26,33 @@ const (
 )
 
 type upstreamProxy struct {
-	Host                string    `json:"host"`
-	Port                int       `json:"port"`
-	Country             string    `json:"country,omitempty"`
-	Source              string    `json:"source"`
-	SourceUpdatedAt     time.Time `json:"source_updated_at,omitempty"`
-	Status              string    `json:"status"`
-	Disabled            bool      `json:"disabled,omitempty"`
-	AddedAt             time.Time `json:"added_at"`
-	LastSeenAt          time.Time `json:"last_seen_at"`
-	LastChecked         time.Time `json:"last_checked,omitempty"`
-	LastSuccess         time.Time `json:"last_success,omitempty"`
-	LastFailure         time.Time `json:"last_failure,omitempty"`
-	Successes           uint64    `json:"successes"`
-	Failures            uint64    `json:"failures"`
-	ConsecutiveFailures int       `json:"consecutive_failures"`
-	LatencyMS           int64     `json:"latency_ms,omitempty"`
-	LastError           string    `json:"last_error,omitempty"`
-	LastErrorCategory   string    `json:"last_error_category,omitempty"`
-	NextCheck           time.Time `json:"next_check,omitempty"`
-	BlockedUntil        time.Time `json:"blocked_until,omitempty"`
-	ClientSuccesses     uint64    `json:"client_successes"`
-	ClientFailures      uint64    `json:"client_failures"`
-	ClientLatencyMS     int64     `json:"client_latency_ms,omitempty"`
-	LastClientSuccess   time.Time `json:"last_client_success,omitempty"`
-	LastClientFailure   time.Time `json:"last_client_failure,omitempty"`
+	Host                    string    `json:"host"`
+	Port                    int       `json:"port"`
+	Country                 string    `json:"country,omitempty"`
+	Source                  string    `json:"source"`
+	SourceUpdatedAt         time.Time `json:"source_updated_at,omitempty"`
+	Status                  string    `json:"status"`
+	Disabled                bool      `json:"disabled,omitempty"`
+	AddedAt                 time.Time `json:"added_at"`
+	LastSeenAt              time.Time `json:"last_seen_at"`
+	LastChecked             time.Time `json:"last_checked,omitempty"`
+	LastSuccess             time.Time `json:"last_success,omitempty"`
+	LastFailure             time.Time `json:"last_failure,omitempty"`
+	Successes               uint64    `json:"successes"`
+	Failures                uint64    `json:"failures"`
+	ConsecutiveFailures     int       `json:"consecutive_failures"`
+	LatencyMS               int64     `json:"latency_ms,omitempty"`
+	LastError               string    `json:"last_error,omitempty"`
+	LastErrorCategory       string    `json:"last_error_category,omitempty"`
+	NextCheck               time.Time `json:"next_check,omitempty"`
+	BlockedUntil            time.Time `json:"blocked_until,omitempty"`
+	ClientSuccesses         uint64    `json:"client_successes"`
+	ClientFailures          uint64    `json:"client_failures"`
+	ClientTargetFailures    uint64    `json:"client_target_failures"`
+	ClientLatencyMS         int64     `json:"client_latency_ms,omitempty"`
+	LastClientSuccess       time.Time `json:"last_client_success,omitempty"`
+	LastClientFailure       time.Time `json:"last_client_failure,omitempty"`
+	LastClientTargetFailure time.Time `json:"last_client_target_failure,omitempty"`
 
 	active   int
 	checking bool
@@ -59,36 +61,38 @@ type upstreamProxy struct {
 func (p *upstreamProxy) id() string { return net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) }
 
 type proxyView struct {
-	ID                   string    `json:"id"`
-	Host                 string    `json:"host"`
-	Port                 int       `json:"port"`
-	Country              string    `json:"country,omitempty"`
-	Source               string    `json:"source"`
-	SourceUpdatedAt      time.Time `json:"source_updated_at,omitempty"`
-	Status               string    `json:"status"`
-	Disabled             bool      `json:"disabled"`
-	Checking             bool      `json:"checking"`
-	Selectable           bool      `json:"selectable"`
-	SelectionBlockReason string    `json:"selection_block_reason,omitempty"`
-	Successes            uint64    `json:"successes"`
-	Failures             uint64    `json:"failures"`
-	ConsecutiveFailures  int       `json:"consecutive_failures"`
-	LatencyMS            int64     `json:"latency_ms,omitempty"`
-	Active               int       `json:"active"`
-	LastError            string    `json:"last_error,omitempty"`
-	LastErrorCategory    string    `json:"last_error_category,omitempty"`
-	AddedAt              time.Time `json:"added_at"`
-	LastSeenAt           time.Time `json:"last_seen_at"`
-	LastChecked          time.Time `json:"last_checked,omitempty"`
-	LastSuccess          time.Time `json:"last_success,omitempty"`
-	LastFailure          time.Time `json:"last_failure,omitempty"`
-	NextCheck            time.Time `json:"next_check,omitempty"`
-	BlockedUntil         time.Time `json:"blocked_until,omitempty"`
-	ClientSuccesses      uint64    `json:"client_successes"`
-	ClientFailures       uint64    `json:"client_failures"`
-	ClientLatencyMS      int64     `json:"client_latency_ms,omitempty"`
-	LastClientSuccess    time.Time `json:"last_client_success,omitempty"`
-	LastClientFailure    time.Time `json:"last_client_failure,omitempty"`
+	ID                      string    `json:"id"`
+	Host                    string    `json:"host"`
+	Port                    int       `json:"port"`
+	Country                 string    `json:"country,omitempty"`
+	Source                  string    `json:"source"`
+	SourceUpdatedAt         time.Time `json:"source_updated_at,omitempty"`
+	Status                  string    `json:"status"`
+	Disabled                bool      `json:"disabled"`
+	Checking                bool      `json:"checking"`
+	Selectable              bool      `json:"selectable"`
+	SelectionBlockReason    string    `json:"selection_block_reason,omitempty"`
+	Successes               uint64    `json:"successes"`
+	Failures                uint64    `json:"failures"`
+	ConsecutiveFailures     int       `json:"consecutive_failures"`
+	LatencyMS               int64     `json:"latency_ms,omitempty"`
+	Active                  int       `json:"active"`
+	LastError               string    `json:"last_error,omitempty"`
+	LastErrorCategory       string    `json:"last_error_category,omitempty"`
+	AddedAt                 time.Time `json:"added_at"`
+	LastSeenAt              time.Time `json:"last_seen_at"`
+	LastChecked             time.Time `json:"last_checked,omitempty"`
+	LastSuccess             time.Time `json:"last_success,omitempty"`
+	LastFailure             time.Time `json:"last_failure,omitempty"`
+	NextCheck               time.Time `json:"next_check,omitempty"`
+	BlockedUntil            time.Time `json:"blocked_until,omitempty"`
+	ClientSuccesses         uint64    `json:"client_successes"`
+	ClientFailures          uint64    `json:"client_failures"`
+	ClientTargetFailures    uint64    `json:"client_target_failures"`
+	ClientLatencyMS         int64     `json:"client_latency_ms,omitempty"`
+	LastClientSuccess       time.Time `json:"last_client_success,omitempty"`
+	LastClientFailure       time.Time `json:"last_client_failure,omitempty"`
+	LastClientTargetFailure time.Time `json:"last_client_target_failure,omitempty"`
 }
 
 type poolSummary struct {
@@ -604,8 +608,10 @@ func (p *proxyPool) recordClientTargetFailure(id string, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if item := p.proxies[id]; item != nil {
-		item.ClientFailures++
-		item.LastClientFailure = now
+		// Destination failures are scoped to target+proxy. They must not lower
+		// the proxy's global client reliability score or full-probe health.
+		item.ClientTargetFailures++
+		item.LastClientTargetFailure = now
 		p.dirty = true
 	}
 }
@@ -921,8 +927,9 @@ func (p *proxyPool) snapshot(now time.Time) []proxyView {
 			AddedAt: item.AddedAt, LastSeenAt: item.LastSeenAt, LastChecked: item.LastChecked,
 			LastSuccess: item.LastSuccess, LastFailure: item.LastFailure, NextCheck: item.NextCheck,
 			BlockedUntil: item.BlockedUntil, ClientSuccesses: item.ClientSuccesses,
-			ClientFailures: item.ClientFailures, ClientLatencyMS: item.ClientLatencyMS,
-			LastClientSuccess: item.LastClientSuccess, LastClientFailure: item.LastClientFailure,
+			ClientFailures: item.ClientFailures, ClientTargetFailures: item.ClientTargetFailures,
+			ClientLatencyMS: item.ClientLatencyMS, LastClientSuccess: item.LastClientSuccess,
+			LastClientFailure: item.LastClientFailure, LastClientTargetFailure: item.LastClientTargetFailure,
 		})
 	}
 	priority := func(status string) int {
