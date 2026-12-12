@@ -15,11 +15,12 @@ import (
 // poolSettings controls the local proxy pool. The pool is filled by FOFA and
 // has no cloud-provider quota or cost dimension.
 type poolSettings struct {
-	StatePath   string `json:"state_path,omitempty"`
-	MaxSize     int    `json:"max_size"`
-	MinHealthy  int    `json:"min_healthy"`
-	MaxPerProxy int    `json:"max_per_proxy"`
-	Selection   string `json:"selection"`
+	StatePath      string `json:"state_path,omitempty"`
+	MaxSize        int    `json:"max_size"`
+	MinHealthy     int    `json:"min_healthy"`
+	MaxPerProxy    int    `json:"max_per_proxy"`
+	Selection      string `json:"selection"`
+	ClientRotation string `json:"client_rotation"`
 }
 
 // fofaConfig contains the FOFA API credentials and discovery policy. The API
@@ -89,6 +90,7 @@ type agentConfig struct {
 	Password        string `json:"password"`
 	ManagementToken string `json:"management_token,omitempty"`
 	MaxConnections  int    `json:"max_connections"`
+	MaxPerClient    int    `json:"max_per_client"`
 
 	Pool   poolSettings `json:"pool"`
 	Fofa   fofaConfig   `json:"fofa"`
@@ -151,6 +153,9 @@ func withDefaults(c agentConfig) agentConfig {
 	if c.MaxConnections == 0 {
 		c.MaxConnections = 64
 	}
+	if c.MaxPerClient == 0 {
+		c.MaxPerClient = 16
+	}
 	if c.Pool.MaxSize == 0 {
 		c.Pool.MaxSize = 5000
 	}
@@ -162,6 +167,9 @@ func withDefaults(c agentConfig) agentConfig {
 	}
 	if c.Pool.Selection == "" {
 		c.Pool.Selection = "weighted"
+	}
+	if c.Pool.ClientRotation == "" {
+		c.Pool.ClientRotation = "per_client"
 	}
 	if c.Pool.StatePath == "" {
 		c.Pool.StatePath = filepath.Join(c.dataDir(), "pool.json")
@@ -293,8 +301,11 @@ func loadAgentConfig(path string) (agentConfig, error) {
 	if err = validateSettings(settingsFrom(c)); err != nil {
 		return c, err
 	}
-	if c.MaxConnections < 1 || c.MaxConnections > 64 {
-		return c, fmt.Errorf("max_connections must be between 1 and 64")
+	if c.MaxConnections < 1 || c.MaxConnections > 1024 {
+		return c, fmt.Errorf("max_connections must be between 1 and 1024")
+	}
+	if c.MaxPerClient < 1 || c.MaxPerClient > 256 {
+		return c, fmt.Errorf("max_per_client must be between 1 and 256")
 	}
 	if strings.Contains(c.Password, "CHANGE_ME") {
 		return c, fmt.Errorf("replace placeholder credentials before starting")

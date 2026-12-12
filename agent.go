@@ -41,6 +41,7 @@ type agent struct {
 	rejectionLog *log.Logger
 	connections  *connectionLog
 	targets      *targetPolicy
+	clients      *clientPolicy
 	pool         *proxyPool
 	fofa         *fofaClient
 	allowPrivate bool // tests only; never populated from configuration
@@ -58,6 +59,7 @@ type agent struct {
 	failed               atomic.Uint64
 	rejectedPrivate      atomic.Uint64
 	rejectedLimit        atomic.Uint64
+	rejectedClient       atomic.Uint64
 	noUpstream           atomic.Uint64
 	cachedTargetFailures atomic.Uint64
 
@@ -81,8 +83,8 @@ func newAgent(c agentConfig) (*agent, error) {
 	if limit == 0 {
 		limit = 64
 	}
-	if limit < 1 || limit > 64 {
-		return nil, fmt.Errorf("max_connections must be between 1 and 64")
+	if limit < 1 || limit > 1024 {
+		return nil, fmt.Errorf("max_connections must be between 1 and 1024")
 	}
 	stopCtx, cancel := context.WithCancel(context.Background())
 	a := &agent{
@@ -91,6 +93,7 @@ func newAgent(c agentConfig) (*agent, error) {
 		rejectionLog:    log.New(os.Stderr, "proxy_reject ", log.LstdFlags),
 		connections:     newConnectionLog(c),
 		targets:         newTargetPolicy(),
+		clients:         newClientPolicy(),
 		pool:            pool,
 		fofa:            fofa,
 		live:            make(map[net.Conn]struct{}),
@@ -161,12 +164,39 @@ func upstreamAttemptTimeout(selected *selectedProxy) time.Duration {
 	return timeout
 }
 
+func (a *agent) selectUpstream(clientKey string, cfg agentConfig, tried map[string]bool, now time.Time) *selectedProxy {
+	if clientKey == "" || cfg.Pool.ClientRotation != "per_client" {
+		return a.pool.selectProxy(tried, now)
+	}
+	previous := a.clients.previous(clientKey)
+	selected := (*selectedProxy)(nil)
+	if previous != "" && !tried[previous] {
+		exclude := make(map[string]bool, len(tried)+1)
+		for id, value := range tried {
+			exclude[id] = value
+		}
+		exclude[previous] = true
+		selected = a.pool.selectProxy(exclude, now)
+	}
+	if selected == nil {
+		// Availability wins when the previous node is the only viable choice.
+		selected = a.pool.selectProxy(tried, now)
+	}
+	if selected != nil {
+		// Reserve the rotation position immediately so concurrent new connections
+		// from the same client do not all choose the same next upstream.
+		a.clients.remember(clientKey, selected.ID, now)
+	}
+	return selected
+}
+
 func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	record := recordFrom(ctx)
 	if record != nil {
 		record.target(address, "queued")
 	}
 	cfg := a.config()
+	clientKey, _ := ctx.Value(clientContextKey{}).(string)
 	ctx, cancel := context.WithTimeout(ctx, maxDialDuration)
 	defer cancel()
 	target, err := normalizeTarget(address)
@@ -224,6 +254,21 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 		}
 	}()
 
+	clientHeld := false
+	if clientKey != "" {
+		if !a.clients.acquire(clientKey, cfg.MaxPerClient, time.Now()) {
+			a.rejectedClient.Add(1)
+			a.rejectionLog.Printf("connection_reject reason=client_connection_limit active=%d target=%q", a.active.Load(), target)
+			return nil, fmt.Errorf("maximum active connections for client reached")
+		}
+		clientHeld = true
+	}
+	defer func() {
+		if clientHeld {
+			a.clients.release(clientKey, time.Now())
+		}
+	}()
+
 	releaseProbe, gateErr := a.targets.acquire(ctx, target)
 	if gateErr != nil {
 		var gated *targetGateError
@@ -239,7 +284,7 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 	dialAttempts := 0
 	var last error
 	for selections := 0; selections < maxDialSelections && dialAttempts < maxDialAttempts; selections++ {
-		selected := a.pool.selectProxy(tried, time.Now())
+		selected := a.selectUpstream(clientKey, cfg, tried, time.Now())
 		if selected == nil {
 			break
 		}
@@ -297,21 +342,28 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 		if record != nil {
 			record.connected(selected.ID)
 		}
+		clientOwned := clientHeld
 		tracked := &trackedConn{Conn: conn, onClose: func() {
 			a.pool.release(selected.ID)
 			a.active.Add(-1)
+			if clientOwned {
+				a.clients.release(clientKey, time.Now())
+				clientOwned = false
+			}
 			<-a.slots
 		}}
 		a.lifeMu.Lock()
 		if a.stopping {
 			a.lifeMu.Unlock()
 			slotHeld = false
+			clientHeld = false
 			tracked.Close()
 			return nil, fmt.Errorf("proxy is stopping")
 		}
 		a.live[tracked] = struct{}{}
 		a.lifeMu.Unlock()
 		slotHeld = false
+		clientHeld = false
 		return &liveConn{trackedConn: tracked, agent: a, id: selected.ID}, nil
 	}
 	if last == nil {
@@ -390,6 +442,7 @@ func (a *agent) handleSOCKS(conn net.Conn) {
 	// client socket has already expired.
 	conn.SetDeadline(time.Now().Add(maxDialDuration + 5*time.Second))
 	ctx := context.WithValue(context.Background(), connectionContextKey{}, record)
+	ctx = context.WithValue(ctx, clientContextKey{}, clientKeyFromAddr(conn.RemoteAddr()))
 	remote, err := a.dial(ctx, "tcp", target)
 	if err != nil {
 		_ = writeSOCKS5Reply(conn, socksReplyFor(err))
@@ -836,6 +889,7 @@ func (a *agent) stats() map[string]any {
 	now := time.Now()
 	summary := a.pool.summary(now)
 	logging := a.loggingStatus()
+	trackedClients, clientActive := a.clients.stats()
 	return map[string]any{
 		"version":                 buildVersion(),
 		"started_at":              a.started,
@@ -844,9 +898,14 @@ func (a *agent) stats() map[string]any {
 		"active":                  a.active.Load(),
 		"opening_or_active":       len(a.slots),
 		"max_connections":         cap(a.slots),
+		"max_per_client":          cfg.MaxPerClient,
+		"tracked_clients":         trackedClients,
+		"client_active":           clientActive,
+		"client_rotation":         cfg.Pool.ClientRotation,
 		"success":                 a.success.Load(),
 		"failed":                  a.failed.Load(),
 		"rejected_limit":          a.rejectedLimit.Load(),
+		"rejected_client_limit":   a.rejectedClient.Load(),
 		"rejected_private":        a.rejectedPrivate.Load(),
 		"rejected_no_upstream":    a.noUpstream.Load(),
 		"cached_target_failures":  a.cachedTargetFailures.Load(),

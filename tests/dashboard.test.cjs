@@ -106,7 +106,7 @@ test('configuration loads, keeps edits across views and posts the FOFA pool sche
  get('configPoolMaxSize').value='4000';get('showMonitor').onclick();get('showSettings').onclick();assert.equal(get('configPoolMaxSize').value,'4000');
  let payload;ctx.fetch=async(url,options)=>{assert.equal(url.pathname,'/api/settings');assert.equal(options.headers['X-CSRF-Token'],'test-csrf');payload=JSON.parse(options.body);return {ok:true,json:async()=>({saved:true})}};
  await get('settingsForm').onsubmit({preventDefault(){}});
- assert.equal(payload.pool.max_size,4000);assert.equal(payload.pool.state_path,'/var/lib/cloudproxypool/pool.json');assert.equal(payload.pool.selection,'weighted');
+ assert.equal(payload.pool.max_size,4000);assert.equal(payload.pool.state_path,'/var/lib/cloudproxypool/pool.json');assert.equal(payload.pool.selection,'weighted');assert.equal(payload.pool.client_rotation,'per_client');
  assert.equal(payload.fofa.email,'ops@example.com');assert.equal(payload.fofa.query,'protocol="socks5" && banner="Method:No Authentication"');assert.equal(payload.fofa.api_key,'');
  assert.deepEqual(payload.health.canaries,['www.cloudflare.com:443','example.com:443']);assert.equal(payload.health.concurrency,32);
  assert.deepEqual(payload.target_allow,['api.example.com']);assert.deepEqual(payload.target_ports,[443]);assert.equal(payload.management_token,undefined);

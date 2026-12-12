@@ -117,6 +117,9 @@ func validateSettings(s runtimeSettings) error {
 	if s.Pool.Selection != "weighted" && s.Pool.Selection != "round_robin" {
 		return fmt.Errorf("出口选择策略应为健康度加权或轮换")
 	}
+	if s.Pool.ClientRotation != "per_client" && s.Pool.ClientRotation != "shared" {
+		return fmt.Errorf("客户端连接策略应为每客户端避开上一节点或共享选择")
+	}
 	if s.Pool.StatePath == "" || !filepath.IsAbs(s.Pool.StatePath) {
 		return fmt.Errorf("代理池状态文件必须使用绝对路径")
 	}

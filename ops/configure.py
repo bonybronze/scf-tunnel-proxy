@@ -29,6 +29,7 @@ def create_config(output, user, password, fofa_email="", fofa_api_key=""):
         "user": user,
         "password": password,
         "max_connections": 64,
+        "max_per_client": 16,
         "upstream_network": "auto",
         "target_allow": [],
         "target_deny": [],
@@ -39,6 +40,7 @@ def create_config(output, user, password, fofa_email="", fofa_api_key=""):
             "min_healthy": 100,
             "max_per_proxy": 4,
             "selection": "weighted",
+            "client_rotation": "per_client",
         },
         "fofa": {
             "enabled": bool(email and key),

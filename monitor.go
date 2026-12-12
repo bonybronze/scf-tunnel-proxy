@@ -208,7 +208,7 @@ func (r *connectionRecord) categoryFor(err error) {
 	case strings.Contains(err.Error(), "no eligible upstream"):
 		cat, diag = "local_limit", "当前没有通过健康检查且有并发空位的上游；这不是单个目标故障"
 	case strings.Contains(err.Error(), "maximum active connections"):
-		cat, diag = "local_limit", "入口并发连接已达上限，请稍后重试"
+		cat, diag = "local_limit", "入口或单客户端并发连接已达上限，请稍后重试"
 	case strings.Contains(err.Error(), "recently failed"), strings.Contains(err.Error(), "probe in progress"):
 		cat, diag = "local_limit", "目标最近失败或正在探测，本地短暂退避"
 	case strings.Contains(err.Error(), "target rejected"), strings.Contains(err.Error(), "private/local"),

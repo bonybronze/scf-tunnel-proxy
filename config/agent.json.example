@@ -4,6 +4,7 @@
   "user": "cloudproxy",
   "password": "CHANGE_ME_RANDOM_PROXY_PASSWORD",
   "max_connections": 64,
+  "max_per_client": 16,
   "upstream_network": "auto",
   "target_allow": [],
   "target_deny": [],
@@ -13,7 +14,8 @@
     "max_size": 5000,
     "min_healthy": 100,
     "max_per_proxy": 4,
-    "selection": "weighted"
+    "selection": "weighted",
+    "client_rotation": "per_client"
   },
   "fofa": {
     "enabled": true,
