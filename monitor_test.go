@@ -166,6 +166,55 @@ func TestPoolAPIAndManagementActions(t *testing.T) {
 	}
 }
 
+func TestPoolAPIPagination(t *testing.T) {
+	c, a := setupTest(t)
+	defer a.shutdown()
+	for port := 1080; port < 1083; port++ {
+		addVerifiedProxy(t, a.pool, "1.1.1.1", port)
+	}
+	get := func(path string) (int, []byte) {
+		r := httptest.NewRequest("GET", "http://monitor.example"+path, nil)
+		r.SetBasicAuth(c.User, c.Password)
+		w := httptest.NewRecorder()
+		dashboardHandler(c, a).ServeHTTP(w, r)
+		return w.Code, w.Body.Bytes()
+	}
+	code, body := get("/api/pool?limit=1&offset=1")
+	if code != 200 {
+		t.Fatalf("pool page status = %d: %s", code, body)
+	}
+	var page struct {
+		Proxies   []proxyView `json:"proxies"`
+		TotalRows int         `json:"total_rows"`
+		Offset    int         `json:"offset"`
+		Limit     int         `json:"limit"`
+		Truncated bool        `json:"truncated"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.TotalRows != 3 || page.Offset != 1 || page.Limit != 1 || !page.Truncated || len(page.Proxies) != 1 || page.Proxies[0].Port != 1081 {
+		t.Fatalf("unexpected middle page: %+v", page)
+	}
+	code, body = get("/api/pool?limit=2&offset=99")
+	if code != 200 {
+		t.Fatalf("out-of-range page status = %d: %s", code, body)
+	}
+	page = struct {
+		Proxies   []proxyView `json:"proxies"`
+		TotalRows int         `json:"total_rows"`
+		Offset    int         `json:"offset"`
+		Limit     int         `json:"limit"`
+		Truncated bool        `json:"truncated"`
+	}{}
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.TotalRows != 3 || page.Offset != 3 || len(page.Proxies) != 0 {
+		t.Fatalf("out-of-range page was not bounded: %+v", page)
+	}
+}
+
 func TestScrapeAndCheckEndpointsRespectCSRF(t *testing.T) {
 	c, a := setupTest(t)
 	defer a.shutdown()

@@ -378,19 +378,30 @@ func (a *agent) poolJSON(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
+	offset := 0
+	if value := r.URL.Query().Get("offset"); value != "" {
+		if parsed, err := strconv.Atoi(value); err == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
 	now := time.Now()
 	all := a.pool.snapshot(now)
-	truncated := false
-	rows := all
-	if len(rows) > limit {
-		rows = rows[:limit]
-		truncated = true
+	if offset > len(all) {
+		offset = len(all)
 	}
+	end := offset + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	rows := all[offset:end]
+	truncated := offset > 0 || end < len(all)
 	cfg := a.config()
 	json.NewEncoder(w).Encode(map[string]any{
 		"summary":      a.pool.summary(now),
 		"proxies":      rows,
 		"total_rows":   len(all),
+		"offset":       offset,
+		"limit":        limit,
 		"truncated":    truncated,
 		"fofa":         a.fofa.status(cfg.Fofa.Enabled, cfg.Fofa),
 		"save_error":   a.pool.saveError(),
