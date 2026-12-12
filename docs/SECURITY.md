@@ -18,7 +18,7 @@
 
 ## 哪些文件不能提交
 
-- FOFA API Key、账号邮箱与真实查询结果清单。
+- FOFA API Key 与真实查询结果清单。
 - 真实 `agent.json`、`tunnel.json`、`settings.json`、`pool.json` 和代理密码。
 - 连接日志、测试目标认证信息、Cookie 和完整业务响应。
 - SSH/CA/其他私钥、真实 Proxifier 配置导出、含凭据的诊断包。

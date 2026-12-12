@@ -33,7 +33,6 @@ type poolSettings struct {
 type fofaConfig struct {
 	Enabled           bool   `json:"enabled"`
 	BaseURL           string `json:"base_url"`
-	Email             string `json:"email"`
 	APIKey            string `json:"api_key,omitempty"`
 	Query             string `json:"query"`
 	PageSize          int    `json:"page_size"`
@@ -49,15 +48,22 @@ type fofaConfig struct {
 // UnmarshalJSON preserves the difference between an omitted max_age_days and
 // an explicit zero, which intentionally disables FOFA age filtering.
 func (c *fofaConfig) UnmarshalJSON(raw []byte) error {
-	type plain fofaConfig
-	var decoded plain
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&decoded); err != nil {
-		return err
-	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	// FOFA now accepts key-only API authentication. Silently discard the legacy
+	// email field so an upgrade also removes it from runtime configuration.
+	delete(fields, "email")
+	sanitized, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	type plain fofaConfig
+	var decoded plain
+	decoder := json.NewDecoder(bytes.NewReader(sanitized))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
 		return err
 	}
 	*c = fofaConfig(decoded)
@@ -251,9 +257,6 @@ func withDefaults(c agentConfig) agentConfig {
 	if c.Health.EvictAfterHours == 0 {
 		c.Health.EvictAfterHours = 168
 	}
-	if email := strings.TrimSpace(os.Getenv("FOFA_EMAIL")); email != "" {
-		c.Fofa.Email = email
-	}
 	if key := strings.TrimSpace(os.Getenv("FOFA_API_KEY")); key != "" {
 		c.Fofa.APIKey = key
 	}
@@ -352,8 +355,8 @@ func loadAgentConfig(path string) (agentConfig, error) {
 		return c, fmt.Errorf("pool.state_path must be an absolute path different from settings_path")
 	}
 	if c.Fofa.Enabled {
-		if c.Fofa.Email == "" || c.Fofa.APIKey == "" {
-			return c, fmt.Errorf("启用 FOFA 抓取时必须配置 email 和 api_key；可通过 FOFA_EMAIL/FOFA_API_KEY 环境变量注入")
+		if c.Fofa.APIKey == "" {
+			return c, fmt.Errorf("启用 FOFA 抓取时必须配置 api_key；可通过 FOFA_API_KEY 环境变量注入")
 		}
 	}
 	return c, nil

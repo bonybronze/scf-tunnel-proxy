@@ -21,7 +21,7 @@ bash ops/build.sh          # x86_64 / amd64
 python3 ops/configure.py --output config/agent.json
 ```
 
-向导询问代理/页面密码，并生成默认的池、健康检查和 FOFA 设置。FOFA 邮箱/API Key 可留到页面填写；也可以加 `--email you@example.com` 在向导中录入。密码不回显，文件权限 600，已有文件不会覆盖。
+向导询问代理/页面密码，并生成默认的池、健康检查和 FOFA 设置。FOFA API Key 可留到页面填写；也可以加 `--with-fofa` 在向导中隐藏录入。密码不回显，文件权限 600，已有文件不会覆盖。
 
 ## 3. 检查并安装
 
@@ -49,7 +49,7 @@ ssh -N -L 18081:127.0.0.1:8081 your-user@your-server
 
 浏览器打开 `http://127.0.0.1:18081`，用配置向导设置的账号密码登录。进入 **设置 → FOFA 抓取**：
 
-1. 填写 FOFA 邮箱和 API Key。
+1. 填写 FOFA API Key。
 2. 确认查询语句，例如：
    `protocol="socks5" && banner="Method:No Authentication" && country="CN"`
 3. 设置每页数量、最大页数、单次最大结果和抓取间隔。
@@ -57,7 +57,7 @@ ssh -N -L 18081:127.0.0.1:8081 your-user@your-server
 5. 点击 **立即抓取**，等待池中出现节点。
 6. 点击 **立即健康检查** 或等待后台检查；只有验证通过的节点参与新连接。
 
-FOFA 凭据也可以放在环境变量 `FOFA_EMAIL` / `FOFA_API_KEY` 中，但不建议同时写入 Git 或 shell 历史。
+FOFA API Key 也可以放在环境变量 `FOFA_API_KEY` 中，但不建议同时写入 Git 或 shell 历史。
 
 ## 5. 验收
 

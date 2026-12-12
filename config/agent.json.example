@@ -25,7 +25,6 @@
   "fofa": {
     "enabled": true,
     "base_url": "https://fofa.info",
-    "email": "CHANGE_ME_FOFA_EMAIL",
     "api_key": "CHANGE_ME_FOFA_API_KEY",
     "query": "protocol=\"socks5\" && banner=\"Method:No Authentication\" && country=\"CN\"",
     "page_size": 1000,

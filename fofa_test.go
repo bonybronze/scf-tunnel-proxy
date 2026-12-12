@@ -58,7 +58,7 @@ func TestFofaSearchPaginationHeadersAndDedupe(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		q := r.URL.Query()
-		if q.Get("email") != "user@example.com" || q.Get("key") != "secret-key" {
+		if q.Get("email") != "" || q.Get("key") != "secret-key" {
 			t.Errorf("credentials missing from request")
 		}
 		qb, _ := base64.StdEncoding.DecodeString(q.Get("qbase64"))
@@ -89,7 +89,7 @@ func TestFofaSearchPaginationHeadersAndDedupe(t *testing.T) {
 	defer server.Close()
 	f := newFofaClient()
 	results, pages, err := f.search(context.Background(), fofaConfig{
-		BaseURL: server.URL, Email: "user@example.com", APIKey: "secret-key", Query: query,
+		BaseURL: server.URL, APIKey: "secret-key", Query: query,
 		PageSize: 2, MaxPages: 5, MaxResults: 10,
 	})
 	if err != nil {
@@ -121,7 +121,7 @@ func TestFofaKeepsPartialResultsWhenALaterPageFails(t *testing.T) {
 	defer server.Close()
 	f := newFofaClient()
 	results, pages, err := f.search(context.Background(), fofaConfig{
-		BaseURL: server.URL, Email: "user@example.com", APIKey: "secret-key", Query: `protocol="socks5"`,
+		BaseURL: server.URL, APIKey: "secret-key", Query: `protocol="socks5"`,
 		PageSize: 2, MaxPages: 5, MaxResults: 10,
 	})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
@@ -158,7 +158,7 @@ func TestFofaRetriesOneRateLimit(t *testing.T) {
 	defer server.Close()
 	f := newFofaClient()
 	results, pages, err := f.search(context.Background(), fofaConfig{
-		BaseURL: server.URL, Email: "user@example.com", APIKey: "secret-key", Query: `protocol="socks5"`,
+		BaseURL: server.URL, APIKey: "secret-key", Query: `protocol="socks5"`,
 		PageSize: 2, MaxPages: 5, MaxResults: 10,
 	})
 	if err != nil {
@@ -183,7 +183,7 @@ func TestFofaRotatesPageWindowWithoutIncreasingBudget(t *testing.T) {
 	}))
 	defer server.Close()
 	f := newFofaClient()
-	cfg := fofaConfig{BaseURL: server.URL, Email: "user@example.com", APIKey: "secret", Query: `protocol="socks5"`, PageSize: 2, MaxPages: 1, MaxResults: 10, TimeoutSeconds: 2}
+	cfg := fofaConfig{BaseURL: server.URL, APIKey: "secret", Query: `protocol="socks5"`, PageSize: 2, MaxPages: 1, MaxResults: 10, TimeoutSeconds: 2}
 	for i := 0; i < 3; i++ {
 		if _, _, err := f.search(context.Background(), cfg); err != nil {
 			t.Fatal(err)
@@ -222,7 +222,7 @@ func TestFofaCursorAdvanceFromRestoredPageDoesNotSkip(t *testing.T) {
 	f.restoreCursor(query, 3)
 	next := 0
 	f.windowAdvance = func(_ string, page int) { next = page }
-	results, pages, err := f.search(context.Background(), fofaConfig{BaseURL: server.URL, Email: "user@example.com", APIKey: "secret", Query: query, PageSize: 1, MaxPages: 2, MaxResults: 10, TimeoutSeconds: 2})
+	results, pages, err := f.search(context.Background(), fofaConfig{BaseURL: server.URL, APIKey: "secret", Query: query, PageSize: 1, MaxPages: 2, MaxResults: 10, TimeoutSeconds: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestFofaPaginationUsesRawRowsWhenSomeAreMalformed(t *testing.T) {
 	}))
 	defer server.Close()
 	f := newFofaClient()
-	results, pages, err := f.search(context.Background(), fofaConfig{BaseURL: server.URL, Email: "user@example.com", APIKey: "secret", Query: `protocol="socks5"`, PageSize: 2, MaxPages: 2, MaxResults: 10, TimeoutSeconds: 2})
+	results, pages, err := f.search(context.Background(), fofaConfig{BaseURL: server.URL, APIKey: "secret", Query: `protocol="socks5"`, PageSize: 2, MaxPages: 2, MaxResults: 10, TimeoutSeconds: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,14 +286,14 @@ func TestFofaFailureBackoffAndRecovery(t *testing.T) {
 	}
 }
 
-func TestFofaErrorsRedactURLEncodedCredentials(t *testing.T) {
-	cfg := fofaConfig{Email: "user+tag@example.com", APIKey: "a/b+c=d"}
-	raw := `Get "https://fofa.info/api/v1/search/all?email=user%2Btag%40example.com&key=a%2Fb%2Bc%3Dd&page=6": context deadline exceeded`
+func TestFofaErrorsRedactURLEncodedKey(t *testing.T) {
+	cfg := fofaConfig{APIKey: "a/b+c=d"}
+	raw := `Get "https://fofa.info/api/v1/search/all?key=a%2Fb%2Bc%3Dd&page=6": context deadline exceeded`
 	got := sanitizeFofaText(raw, cfg)
 	if !strings.Contains(got, "[redacted]") {
 		t.Fatalf("redaction marker missing: %s", got)
 	}
-	for _, leaked := range []string{"user%2Btag", "user+tag@example.com", "a%2Fb", "a/b+c=d"} {
+	for _, leaked := range []string{"a%2Fb", "a/b+c=d"} {
 		if strings.Contains(got, leaked) {
 			t.Fatalf("credential %q leaked: %s", leaked, got)
 		}
@@ -313,7 +313,7 @@ func TestFofaNeverFollowsRedirects(t *testing.T) {
 	defer server.Close()
 	f := newFofaClient()
 	_, _, err := f.search(context.Background(), fofaConfig{
-		BaseURL: server.URL, Email: "u@example.com", APIKey: "top-secret", Query: `protocol="socks5"`,
+		BaseURL: server.URL, APIKey: "top-secret", Query: `protocol="socks5"`,
 		PageSize: 10, MaxPages: 1, MaxResults: 10,
 	})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
@@ -334,7 +334,7 @@ func TestFofaErrorsNeverContainCredentials(t *testing.T) {
 	defer server.Close()
 	f := newFofaClient()
 	_, _, err := f.search(context.Background(), fofaConfig{
-		BaseURL: server.URL, Email: "user@example.com", APIKey: "top-secret", Query: `protocol="socks5"`,
+		BaseURL: server.URL, APIKey: "top-secret", Query: `protocol="socks5"`,
 		PageSize: 10, MaxPages: 1, MaxResults: 10,
 	})
 	if err == nil {

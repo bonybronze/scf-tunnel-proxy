@@ -43,7 +43,7 @@
    const pool=s.pool||{};statePath=pool.state_path||'';
    field('configPoolMaxSize').value=pool.max_size;field('configPoolMinHealthy').value=pool.min_healthy;field('configPoolMaxPerProxy').value=pool.max_per_proxy;field('configPoolSelection').value=pool.selection||'weighted';field('configPoolClientRotation').value=pool.client_rotation||'per_client';
    const fofa=s.fofa||{};baseURL=fofa.base_url||'https://fofa.info';
-   field('configFofaEnabled').checked=Boolean(fofa.enabled);field('configFofaEmail').value=fofa.email||'';field('configFofaKey').value='';
+   field('configFofaEnabled').checked=Boolean(fofa.enabled);field('configFofaKey').value='';
    field('configFofaQuery').value=fofa.query||'';field('configFofaPageSize').value=fofa.page_size;field('configFofaMaxPages').value=fofa.max_pages;field('configFofaMaxResults').value=fofa.max_results;
    field('configFofaInterval').value=fofa.interval_minutes;field('configFofaMinRefresh').value=fofa.min_refresh_minutes;field('configFofaTimeout').value=fofa.timeout_seconds;field('configFofaMaxAge').value=fofa.max_age_days;
    const health=s.health||{};
@@ -80,7 +80,7 @@
     target_allow:lines(field('configAllow').value),target_deny:lines(field('configDeny').value),
     target_ports:ports?ports.split(/[,，\s]+/).map(Number):[],
     pool:{state_path:statePath,max_size:number('configPoolMaxSize'),min_healthy:number('configPoolMinHealthy'),max_per_proxy:number('configPoolMaxPerProxy'),selection:field('configPoolSelection').value,client_rotation:field('configPoolClientRotation').value},
-    fofa:{enabled:field('configFofaEnabled').checked,base_url:baseURL,email:text('configFofaEmail'),api_key:field('configFofaKey').value,query:field('configFofaQuery').value.trim(),page_size:number('configFofaPageSize'),max_pages:number('configFofaMaxPages'),max_results:number('configFofaMaxResults'),interval_minutes:number('configFofaInterval'),min_refresh_minutes:number('configFofaMinRefresh'),timeout_seconds:number('configFofaTimeout'),max_age_days:number('configFofaMaxAge')},
+    fofa:{enabled:field('configFofaEnabled').checked,base_url:baseURL,api_key:field('configFofaKey').value,query:field('configFofaQuery').value.trim(),page_size:number('configFofaPageSize'),max_pages:number('configFofaMaxPages'),max_results:number('configFofaMaxResults'),interval_minutes:number('configFofaInterval'),min_refresh_minutes:number('configFofaMinRefresh'),timeout_seconds:number('configFofaTimeout'),max_age_days:number('configFofaMaxAge')},
     health:{disabled:field('configHealthDisabled').checked,interval_seconds:number('configHealthInterval'),timeout_seconds:number('configHealthTimeout'),concurrency:number('configHealthConcurrency'),canaries:lines(field('configHealthCanaries').value),failure_threshold:number('configHealthFailureThreshold'),cooldown_seconds:number('configHealthCooldown'),max_backoff_seconds:number('configHealthMaxBackoff'),evict_after_failures:number('configHealthEvictFailures'),evict_after_hours:number('configHealthEvictHours')}
    };
    const response=await fetch(new URL('/api/settings',location.origin),{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},credentials:'same-origin',body:JSON.stringify(payload)});

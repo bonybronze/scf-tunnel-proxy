@@ -136,9 +136,6 @@ func validateSettings(s runtimeSettings) error {
 		return fmt.Errorf("代理池状态文件必须使用绝对路径")
 	}
 	if s.Fofa.Enabled {
-		if strings.TrimSpace(s.Fofa.Email) == "" || len(s.Fofa.Email) > 320 || strings.ContainsAny(s.Fofa.Email, "\r\n\x00") {
-			return fmt.Errorf("启用 FOFA 时必须填写账号邮箱")
-		}
 		if s.Fofa.APIKey == "" || len(s.Fofa.APIKey) > 512 || strings.ContainsAny(s.Fofa.APIKey, " \t\r\n\x00") {
 			return fmt.Errorf("启用 FOFA 时必须填写 API Key")
 		}
@@ -309,9 +306,6 @@ func (a *agent) saveSettings(s runtimeSettings) error {
 	}
 	if s.Pool.StatePath == "" {
 		s.Pool.StatePath = current.Pool.StatePath
-	}
-	if s.Fofa.Email == "" {
-		s.Fofa.Email = current.Fofa.Email
 	}
 	if err := validateSettings(s); err != nil {
 		return err

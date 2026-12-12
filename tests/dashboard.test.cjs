@@ -93,7 +93,7 @@ test('settings script initializes and navigation opens the editable page',()=>{
 const fixture={csrf_token:'test-csrf',fofa_api_key_set:true,socks5_password_set:true,nginx_password_set:true,settings:{
  user:'test-user',password:'',socks5_user:'test-socks',socks5_password:'',nginx:{user:'admin',password:''},target_allow:['api.example.com'],target_deny:[],target_ports:[443],upstream_network:'auto',
  pool:{state_path:'/var/lib/cloudproxypool/pool.json',max_size:5000,min_healthy:100,max_per_proxy:4,selection:'weighted'},
- fofa:{enabled:true,base_url:'https://fofa.info',email:'ops@example.com',query:'protocol="socks5" && banner="Method:No Authentication"',page_size:1000,max_pages:5,max_results:5000,interval_minutes:360,min_refresh_minutes:10,timeout_seconds:20,max_age_days:30},
+ fofa:{enabled:true,base_url:'https://fofa.info',api_key:'',query:'protocol="socks5" && banner="Method:No Authentication"',page_size:1000,max_pages:5,max_results:5000,interval_minutes:360,min_refresh_minutes:10,timeout_seconds:20,max_age_days:30},
  health:{disabled:false,interval_seconds:300,timeout_seconds:10,concurrency:32,canaries:['www.cloudflare.com:443','example.com:443'],failure_threshold:2,cooldown_seconds:300,max_backoff_seconds:3600,evict_after_failures:12,evict_after_hours:168},
  logging:{enabled:true,max_file_mb:5,backups:2}}};
 test('configuration loads, keeps edits across views and posts the FOFA pool schema',async()=>{
@@ -102,12 +102,12 @@ test('configuration loads, keeps edits across views and posts the FOFA pool sche
  vm.runInContext('json=async()=>fixture',ctx);vm.runInContext(fs.readFileSync('settings.js','utf8'),ctx);
  get('showSettings').onclick();await new Promise(resolve=>setImmediate(resolve));
  assert.equal(get('saveSettings').disabled,false);assert.equal(get('configUser').value,'test-user');assert.equal(get('configPoolMinHealthy').value,100);
- assert.equal(get('configFofaEmail').value,'ops@example.com');assert.equal(get('configFofaKey').value,'');assert.match(get('configHealthCanaries').value,/www.cloudflare.com:443/);
+ assert.equal(get('configFofaKey').value,'');assert.match(get('configHealthCanaries').value,/www.cloudflare.com:443/);
  get('configPoolMaxSize').value='4000';get('showMonitor').onclick();get('showSettings').onclick();assert.equal(get('configPoolMaxSize').value,'4000');
  let payload;ctx.fetch=async(url,options)=>{assert.equal(url.pathname,'/api/settings');assert.equal(options.headers['X-CSRF-Token'],'test-csrf');payload=JSON.parse(options.body);return {ok:true,json:async()=>({saved:true})}};
  await get('settingsForm').onsubmit({preventDefault(){}});
  assert.equal(payload.pool.max_size,4000);assert.equal(payload.pool.state_path,'/var/lib/cloudproxypool/pool.json');assert.equal(payload.pool.selection,'weighted');assert.equal(payload.pool.client_rotation,'per_client');
- assert.equal(payload.fofa.email,'ops@example.com');assert.equal(payload.fofa.query,'protocol="socks5" && banner="Method:No Authentication"');assert.equal(payload.fofa.api_key,'');
+ assert.equal(payload.fofa.query,'protocol="socks5" && banner="Method:No Authentication"');assert.equal(payload.fofa.api_key,'');assert.equal(payload.fofa.email,undefined);
  assert.deepEqual(payload.health.canaries,['www.cloudflare.com:443','example.com:443']);assert.equal(payload.health.concurrency,32);
  assert.deepEqual(payload.target_allow,['api.example.com']);assert.deepEqual(payload.target_ports,[443]);assert.equal(payload.socks5_user,'test-socks');assert.equal(payload.socks5_password,'');assert.deepEqual(payload.nginx,{user:'admin',password:''});assert.equal(payload.management_token,undefined);
  assert.equal(get('settingsFields').disabled,false);assert.match(get('saveStatus').textContent,/已保存/);

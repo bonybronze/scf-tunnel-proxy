@@ -9,17 +9,12 @@ from pathlib import Path
 DEFAULT_QUERY = 'protocol="socks5" && banner="Method:No Authentication"'
 
 
-def create_config(output, user, password, fofa_email="", fofa_api_key=""):
+def create_config(output, user, password, fofa_api_key=""):
     if not user or ":" in user or any(c in user for c in "\r\n") or len(user.encode()) > 128:
         raise ValueError("账号不能为空，不能含冒号或换行")
     if not 8 <= len(password.encode()) <= 255:
         raise ValueError("代理密码需要 8–255 字节")
-    email = fofa_email.strip()
     key = fofa_api_key.strip()
-    if bool(email) != bool(key):
-        raise ValueError("FOFA 邮箱和 API Key 必须同时填写，或都留空后在页面配置")
-    if email and (len(email) > 320 or any(c in email for c in "\r\n\x00")):
-        raise ValueError("FOFA 邮箱格式无效")
     if key and (len(key) > 512 or any(c in key for c in " \t\r\n\x00")):
         raise ValueError("FOFA API Key 格式无效")
     config = {
@@ -46,9 +41,8 @@ def create_config(output, user, password, fofa_email="", fofa_api_key=""):
             "client_rotation": "per_client",
         },
         "fofa": {
-            "enabled": bool(email and key),
+            "enabled": bool(key),
             "base_url": "https://fofa.info",
-            "email": email,
             "api_key": key,
             "query": DEFAULT_QUERY,
             "page_size": 1000,
@@ -84,7 +78,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("config/agent.json"))
     parser.add_argument("--user", default="cloudproxy")
-    parser.add_argument("--email", default="", help="FOFA 账号邮箱；留空可稍后在页面配置")
+    parser.add_argument("--with-fofa", action="store_true", help="通过隐藏输入设置 FOFA API Key")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("输出文件已存在，不会覆盖；请选择一个新文件")
@@ -92,14 +86,13 @@ def main():
     password = getpass.getpass("代理及页面密码（至少 8 字节，不回显）: ")
     if password != getpass.getpass("再输入一次密码: "):
         parser.error("两次密码不一致")
-    email = args.email.strip()
     key = ""
-    if email:
+    if args.with_fofa:
         key = getpass.getpass("FOFA API Key（不回显）: ")
     else:
-        print("未填写 FOFA 凭据；启动后在“设置 → FOFA 抓取”填写并启用。")
+        print("未填写 FOFA Key；启动后在“设置 → FOFA 抓取”填写并启用。")
     try:
-        create_config(args.output, args.user.strip(), password, email, key)
+        create_config(args.output, args.user.strip(), password, key)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(f"已生成私有配置：{args.output}（权限 600）。可继续执行安装，或用 -check 检查。")

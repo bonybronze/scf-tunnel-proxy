@@ -91,9 +91,9 @@ bash ops/build.sh          # amd64
 python3 ops/configure.py --output config/agent.json
 ```
 
-向导只生成入口账号、密码和代理池默认值；FOFA 邮箱/API Key 可以不填，启动后在页面填写。密码不回显，文件权限 600，已有文件不会覆盖。
+向导只生成入口账号、密码和代理池默认值；FOFA API Key 可以不填，启动后在页面填写。密码不回显，文件权限 600，已有文件不会覆盖。
 
-FOFA 凭据也可以来自环境变量 `FOFA_EMAIL` / `FOFA_API_KEY`。环境变量优先于配置文件，且不会写回页面读取接口。
+FOFA API Key 也可以来自环境变量 `FOFA_API_KEY`。环境变量优先于配置文件，且不会写回页面读取接口。
 
 ### 3. 检查并安装
 
@@ -115,7 +115,7 @@ ssh -N -L 18081:127.0.0.1:8081 your-user@your-server
 
 浏览器访问 `http://127.0.0.1:18081`，使用配置向导设置的账号密码登录。进入 **设置 → FOFA 抓取**，填写：
 
-- FOFA 账号邮箱和 API Key；
+- FOFA API Key；
 - 查询语句，例如：
   `protocol="socks5" && banner="Method:No Authentication" && country="CN"`
 - 每页数量、最大页数、单次最大结果、抓取间隔、超时和结果最大时效。
@@ -174,7 +174,7 @@ curl --noproxy '' --proxy-user "$PROXY_USER:$PROXY_PASSWORD" \
 | 分组 | 内容 |
 | --- | --- |
 | 账户与认证 | 独立的 Nginx、控制台、SOCKS5 账号；SOCKS5 连接串按需查看/复制 |
-| FOFA 抓取 | 启用开关、邮箱、API Key、查询、分页、结果上限、周期、超时、最大时效 |
+| FOFA 抓取 | 启用开关、API Key、查询、分页、结果上限、周期、超时、最大时效 |
 | 代理池与健康 | 池容量、可用节点目标、每上游并发、选择策略、检查间隔/超时/并发、失败阈值、退避、淘汰 |
 | 金丝雀目标 | 手工编辑 1–8 个 TLS 验证站点 |
 | 目标范围 | 允许/拒绝规则与允许端口 |

@@ -11,13 +11,14 @@ class ConfigureTests(unittest.TestCase):
     def test_private_config_without_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"agent.json"
-            configure.create_config(path,"user","test-password","ops@example.com","fofa-key")
+            configure.create_config(path,"user","test-password","fofa-key")
             config=json.loads(path.read_text())
             self.assertEqual(config["socks_addr"],"0.0.0.0:10801")
             self.assertNotIn("http_addr",config)
             self.assertNotIn("nodes",config)
             self.assertEqual(config["user"],"user")
-            self.assertEqual(config["fofa"]["email"],"ops@example.com")
+            self.assertEqual(config["fofa"]["api_key"],"fofa-key")
+            self.assertNotIn("email",config["fofa"])
             self.assertTrue(config["fofa"]["enabled"])
             self.assertEqual(config["pool"]["min_healthy"],100)
             self.assertEqual(config["health"]["canaries"][0],"www.cloudflare.com:443")
@@ -27,18 +28,14 @@ class ConfigureTests(unittest.TestCase):
                 configure.create_config(path,"other","test-password")
             self.assertEqual(path.read_bytes(),before)
 
-    def test_fofa_credentials_are_optional_and_must_be_paired(self):
+    def test_fofa_key_is_optional(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"agent.json"
             configure.create_config(path,"user","test-password")
             config=json.loads(path.read_text())
             self.assertFalse(config["fofa"]["enabled"])
-            self.assertEqual(config["fofa"]["email"],"")
-            path.unlink()
-            for email,key in [("ops@example.com",""),("","fofa-key")]:
-                with self.assertRaises(ValueError):
-                    configure.create_config(path,"user","test-password",email,key)
-                self.assertFalse(path.exists())
+            self.assertNotIn("email",config["fofa"])
+            self.assertEqual(config["fofa"]["api_key"],"")
 
     def test_rejects_unsafe_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -48,7 +45,7 @@ class ConfigureTests(unittest.TestCase):
                     configure.create_config(path,user,password)
                 self.assertFalse(path.exists())
             with self.assertRaises(ValueError):
-                configure.create_config(path,"user","test-password","bad\nemail","key")
+                configure.create_config(path,"user","test-password","bad key")
             self.assertFalse(path.exists())
 
 if __name__ == "__main__":

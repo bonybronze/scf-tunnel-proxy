@@ -840,8 +840,8 @@ func (a *agent) triggerScrape(manual bool) error {
 	if !manual && !cfg.Fofa.Enabled {
 		return fmt.Errorf("FOFA 自动抓取未启用")
 	}
-	if cfg.Fofa.Email == "" || cfg.Fofa.APIKey == "" {
-		return fmt.Errorf("请先保存 FOFA 邮箱和 API Key")
+	if cfg.Fofa.APIKey == "" {
+		return fmt.Errorf("请先保存 FOFA API Key")
 	}
 	if manual {
 		status := a.fofa.status(true, cfg.Fofa)

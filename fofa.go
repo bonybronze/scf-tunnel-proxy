@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,8 +19,9 @@ import (
 )
 
 var (
-	fofaPageDelay  = 1500 * time.Millisecond
-	fofaRetryDelay = 3 * time.Second
+	fofaPageDelay    = 1500 * time.Millisecond
+	fofaRetryDelay   = 3 * time.Second
+	fofaEmailPattern = regexp.MustCompile(`[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 )
 
 type fofaHTTPError struct{ Status int }
@@ -51,7 +53,6 @@ type fofaStatus struct {
 	LastDeferred   int        `json:"last_deferred"`
 	LastPages      int        `json:"last_pages"`
 	Query          string     `json:"query,omitempty"`
-	EmailSet       bool       `json:"email_set"`
 	APIKeySet      bool       `json:"api_key_set"`
 	IntervalMin    int        `json:"interval_minutes"`
 	FailureCount   int        `json:"failure_count"`
@@ -151,7 +152,7 @@ func (f *fofaClient) status(enabled bool, cfg fofaConfig) fofaStatus {
 		Enabled: enabled, Running: f.running, LastError: f.lastError,
 		LastTotal: f.lastTotal, LastAdded: f.lastAdded, LastDuplicate: f.lastDuplicate,
 		LastRejected: f.lastRejected, LastDeferred: f.lastDeferred, LastPages: f.lastPages,
-		Query: cfg.Query, EmailSet: cfg.Email != "", APIKeySet: cfg.APIKey != "",
+		Query: cfg.Query, APIKeySet: cfg.APIKey != "",
 		IntervalMin: cfg.IntervalMinutes, FailureCount: f.failureCount, NextPage: f.nextPage, LastDurationMS: f.lastDuration.Milliseconds(),
 	}
 	if !f.lastAttempt.IsZero() {
@@ -309,7 +310,6 @@ func waitContext(ctx context.Context, delay time.Duration) bool {
 
 func (f *fofaClient) searchPage(ctx context.Context, base *url.URL, cfg fofaConfig, page int) ([]fofaResult, int, error) {
 	query := base.Query()
-	query.Set("email", cfg.Email)
 	query.Set("key", cfg.APIKey)
 	query.Set("qbase64", base64.StdEncoding.EncodeToString([]byte(cfg.Query)))
 	query.Set("page", strconv.Itoa(page))
@@ -457,7 +457,7 @@ func parseFofaTime(value string) time.Time {
 }
 
 func sanitizeFofaText(value string, cfg fofaConfig) string {
-	for _, secret := range []string{cfg.APIKey, cfg.Email} {
+	for _, secret := range []string{cfg.APIKey} {
 		if secret == "" {
 			continue
 		}
@@ -470,7 +470,7 @@ func sanitizeFofaText(value string, cfg fofaConfig) string {
 	if len(value) > 300 {
 		value = value[:300] + "…"
 	}
-	return value
+	return fofaEmailPattern.ReplaceAllString(value, "[redacted]")
 }
 
 func sanitizeFofaError(err error, cfg fofaConfig) string {

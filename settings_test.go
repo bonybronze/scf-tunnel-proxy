@@ -124,8 +124,7 @@ func TestSettingsValidationRejectsUnsafeFOFAAndHealth(t *testing.T) {
 		mutate func(*runtimeSettings)
 		want   string
 	}{
-		{"fofa missing email", func(s *runtimeSettings) { s.Fofa.Enabled = true; s.Fofa.APIKey = "key" }, "邮箱"},
-		{"fofa missing key", func(s *runtimeSettings) { s.Fofa.Enabled = true; s.Fofa.Email = "a@b.c" }, "API Key"},
+		{"fofa missing key", func(s *runtimeSettings) { s.Fofa.Enabled = true; s.Fofa.APIKey = "" }, "API Key"},
 		{"fofa insecure base", func(s *runtimeSettings) { s.Fofa.BaseURL = "http://fofa.info" }, "https"},
 		{"empty query", func(s *runtimeSettings) { s.Fofa.Query = " " }, "查询语句"},
 		{"short interval", func(s *runtimeSettings) { s.Fofa.IntervalMinutes = 1 }, "抓取间隔"},
@@ -232,10 +231,23 @@ func TestLegacySettingsOverlayPreservesCredentials(t *testing.T) {
 }
 
 func TestFOFACredentialsCanComeFromEnvironment(t *testing.T) {
-	t.Setenv("FOFA_EMAIL", "env@example.com")
 	t.Setenv("FOFA_API_KEY", "env-key")
 	c := withDefaults(agentConfig{})
-	if c.Fofa.Email != "env@example.com" || c.Fofa.APIKey != "env-key" {
+	if c.Fofa.APIKey != "env-key" {
 		t.Fatalf("environment credentials ignored: %+v", c.Fofa)
+	}
+}
+
+func TestLegacyFOFAEmailIsDiscarded(t *testing.T) {
+	var cfg fofaConfig
+	if err := json.Unmarshal([]byte(`{"email":"legacy@example.com","api_key":"key","enabled":true}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(cfg)
+	if strings.Contains(string(raw), "legacy@example.com") || strings.Contains(string(raw), `"email"`) {
+		t.Fatalf("legacy email survived decoding: %s", raw)
+	}
+	if cfg.APIKey != "key" || !cfg.Enabled {
+		t.Fatalf("FOFA key was not preserved: %+v", cfg)
 	}
 }
