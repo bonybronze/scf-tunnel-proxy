@@ -109,12 +109,48 @@ func TestTargetPolicyFailureIsScopedToProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	policy.providerFailed(other, "1.1.1.1:1080")
 	release(&proxyDialError{Category: proxyCategoryTarget})
+	release, err = policy.acquire(context.Background(), other)
+	if err != nil {
+		t.Fatalf("one blocked proxy incorrectly backed off the target: %v", err)
+	}
+	release(nil)
+	if policy.cooling() != 0 {
+		t.Fatal("single target+proxy failure opened the target circuit")
+	}
+	for _, provider := range []string{"2.2.2.2:1080", "3.3.3.3:1080", "4.4.4.4:1080"} {
+		release, err = policy.acquire(context.Background(), other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy.providerFailed(other, provider)
+		release(&proxyDialError{Category: proxyCategoryTarget})
+	}
 	if _, err = policy.acquire(context.Background(), other); err == nil || !strings.Contains(err.Error(), "recently failed") {
-		t.Fatalf("target failure did not back off: %v", err)
+		t.Fatalf("diverse target failures did not back off: %v", err)
 	}
 	if policy.cooling() != 1 {
 		t.Fatalf("cooling = %d", policy.cooling())
+	}
+}
+
+func TestAmbiguousTargetTimeoutsDoNotOpenTargetCircuit(t *testing.T) {
+	policy := newTargetPolicy()
+	address := "example.org:443"
+	for _, provider := range []string{"1.1.1.1:1080", "2.2.2.2:1080", "3.3.3.3:1080", "4.4.4.4:1080"} {
+		release, err := policy.acquire(context.Background(), address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy.providerFailed(address, provider, false)
+		release(&proxyDialError{Category: proxyCategoryTarget, TargetAmbiguous: true})
+	}
+	if _, err := policy.acquire(context.Background(), address); err != nil {
+		t.Fatalf("ambiguous timeouts opened the target circuit: %v", err)
+	}
+	if policy.cooling() != 0 {
+		t.Fatal("ambiguous timeouts contributed to target circuit state")
 	}
 }
 

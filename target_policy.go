@@ -98,14 +98,15 @@ func rejectPrivateTarget(ctx context.Context, address string, allowPrivate bool)
 }
 
 type targetState struct {
-	providerFailures map[string]int
-	providerFailedAt map[string]time.Time
-	providerRetry    map[string]time.Time
-	failures         int
-	retryUntil       time.Time
-	healthyUntil     time.Time
-	lastUsed         time.Time
-	probe            chan struct{}
+	providerFailures      map[string]int
+	providerFailedAt      map[string]time.Time
+	providerStrongFailure map[string]time.Time
+	providerRetry         map[string]time.Time
+	failures              int
+	retryUntil            time.Time
+	healthyUntil          time.Time
+	lastUsed              time.Time
+	probe                 chan struct{}
 }
 
 type targetPolicy struct {
@@ -113,6 +114,8 @@ type targetPolicy struct {
 	states map[string]*targetState
 	now    func() time.Time
 }
+
+const targetCircuitMinNetworks = 4
 
 func newTargetPolicy() *targetPolicy {
 	return &targetPolicy{states: make(map[string]*targetState), now: time.Now}
@@ -183,6 +186,29 @@ func (t *targetPolicy) acquire(ctx context.Context, address string) (func(error)
 	}
 }
 
+func (s *targetState) strongFailureNetworks(now time.Time) int {
+	networks := make(map[string]struct{})
+	for provider, failedAt := range s.providerStrongFailure {
+		if now.Sub(failedAt) > 30*time.Minute {
+			continue
+		}
+		host, _, err := net.SplitHostPort(provider)
+		if err != nil {
+			continue
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			continue
+		}
+		bits := 24
+		if addr.Unmap().Is6() {
+			bits = 48
+		}
+		networks[netip.PrefixFrom(addr.Unmap(), bits).Masked().String()] = struct{}{}
+	}
+	return len(networks)
+}
+
 func (t *targetPolicy) complete(address string, s *targetState, probe chan struct{}, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -197,6 +223,7 @@ func (t *targetPolicy) complete(address string, s *targetState, probe chan struc
 	if err != nil && errors.As(err, &dialErr) {
 		targetFailure = dialErr.Category == proxyCategoryTarget
 	}
+	strongTargetFailure := targetFailure && !dialErr.TargetAmbiguous
 	switch {
 	case err == nil:
 		s.failures = 0
@@ -204,15 +231,21 @@ func (t *targetPolicy) complete(address string, s *targetState, probe chan struc
 		s.healthyUntil = now.Add(5 * time.Minute)
 	case targetFailure:
 		s.healthyUntil = time.Time{}
-		s.failures++
-		delay := 30 * time.Second
-		for n := 1; n < s.failures && delay < 10*time.Minute; n++ {
-			delay *= 2
+		if strongTargetFailure && s.strongFailureNetworks(now) >= targetCircuitMinNetworks {
+			s.failures++
+			delay := 30 * time.Second
+			for n := 1; n < s.failures && delay < 10*time.Minute; n++ {
+				delay *= 2
+			}
+			if delay > 10*time.Minute {
+				delay = 10 * time.Minute
+			}
+			s.retryUntil = now.Add(delay)
+		} else {
+			// A few blocked exits or an ambiguous timeout do not prove that the
+			// destination itself is down. Keep trying other independent exits.
+			s.retryUntil = time.Time{}
 		}
-		if delay > 10*time.Minute {
-			delay = 10 * time.Minute
-		}
-		s.retryUntil = now.Add(delay)
 	default:
 		// Upstream/proxy failure says nothing about the destination.
 	}
@@ -259,13 +292,14 @@ func (t *targetPolicy) providerBlocked(address, provider string) bool {
 	return ok && t.now().Before(retry)
 }
 
-func (t *targetPolicy) providerFailed(address, provider string) {
+func (t *targetPolicy) providerFailed(address, provider string, evidence ...bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.states[address]
 	if s == nil {
 		return
 	}
+	strong := len(evidence) == 0 || evidence[0]
 	now := t.now()
 	if s.providerRetry == nil {
 		s.providerRetry = make(map[string]time.Time)
@@ -273,6 +307,12 @@ func (t *targetPolicy) providerFailed(address, provider string) {
 	if s.providerFailures == nil {
 		s.providerFailures = make(map[string]int)
 		s.providerFailedAt = make(map[string]time.Time)
+	}
+	if s.providerStrongFailure == nil {
+		s.providerStrongFailure = make(map[string]time.Time)
+	}
+	if strong {
+		s.providerStrongFailure[provider] = now
 	}
 	if now.Sub(s.providerFailedAt[provider]) > 30*time.Minute {
 		s.providerFailures[provider] = 0
@@ -299,4 +339,5 @@ func (t *targetPolicy) providerSucceeded(address, provider string) {
 	delete(s.providerRetry, provider)
 	delete(s.providerFailures, provider)
 	delete(s.providerFailedAt, provider)
+	delete(s.providerStrongFailure, provider)
 }

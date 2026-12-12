@@ -89,6 +89,7 @@ function renderIssues(s,c){
  else if(!selectable)add('error','当前没有可选节点：待验证 '+(summary.unknown||0)+' · 冷却 '+(summary.cooling||0)+' · 过期 '+(summary.stale||0)+' · 并发满 '+(summary.saturated||0)+'。');
  else if(summary.below_target)add('warning','实际可选 '+selectable+' 个，低于最低目标 '+(summary.min_healthy||100)+'；系统会继续探索和验证候选。');
  if(summary.saturated>0&&selectable>0)add('warning',(summary.saturated||0)+' 个健康节点的单节点并发已满；这是容量状态，不是代理故障。');
+ if(s.cooling_targets>0)add('warning',(s.cooling_targets||0)+' 个目标在多个独立网段失败后暂时退避；只暂停该目标的新尝试，不判坏代理池。');
  const list=$('issueList');list.replaceChildren();if(!issues.length){const item=document.createElement('div');item.className='issue-item ok';item.textContent='当前未发现入口、发现、健康维护、日志或持久化异常。TCP 建连成功仍不代表 HTTP 或业务成功。';list.append(item);return}
  for(const issue of issues.slice(0,6)){const item=document.createElement('div');item.className='issue-item '+issue.tone;item.textContent=issue.text;list.append(item)}
 }

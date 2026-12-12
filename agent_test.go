@@ -333,7 +333,7 @@ func TestAuthRequiredUpstreamIsNotSelected(t *testing.T) {
 	}
 }
 
-func TestRepeatedTargetFailureBacksOffTargetNotPool(t *testing.T) {
+func TestTwoTargetFailuresDoNotBackoffTargetOrPool(t *testing.T) {
 	_, a := setupTest(t)
 	defer a.shutdown()
 	firstHost, firstPort, _ := startScriptedProxy(t, 5, 0, 5)
@@ -345,15 +345,15 @@ func TestRepeatedTargetFailureBacksOffTargetNotPool(t *testing.T) {
 	if !errors.As(err, &proxyErr) || proxyErr.Category != proxyCategoryTarget {
 		t.Fatalf("initial target failure = %v", err)
 	}
-	if a.targets.cooling() != 1 {
-		t.Fatal("target itself did not enter backoff after independent proxy failures")
+	if a.targets.cooling() != 0 {
+		t.Fatal("two WAF-like failures incorrectly opened the target circuit")
 	}
 	_, err = a.dial(context.Background(), "tcp", "example.com:443")
 	var gateErr *targetGateError
-	if !errors.As(err, &gateErr) {
-		t.Fatalf("cached target backoff was not used: %v", err)
+	if errors.As(err, &gateErr) {
+		t.Fatalf("two failures incorrectly triggered global target backoff: %v", err)
 	}
-	if a.cachedTargetFailures.Load() != 1 {
+	if a.cachedTargetFailures.Load() != 0 {
 		t.Fatalf("cached target failure count = %d", a.cachedTargetFailures.Load())
 	}
 	summary := a.pool.summary(time.Now())

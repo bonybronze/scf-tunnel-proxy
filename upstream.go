@@ -28,11 +28,12 @@ const (
 )
 
 type proxyDialError struct {
-	Category string
-	Proxy    string
-	Target   string
-	Detail   string
-	Err      error
+	Category        string
+	Proxy           string
+	Target          string
+	Detail          string
+	TargetAmbiguous bool
+	Err             error
 }
 
 func (e *proxyDialError) Error() string {
@@ -126,7 +127,8 @@ func dialUpstreamProxy(ctx context.Context, network, host string, port int, targ
 			// Once method negotiation succeeded, a CONNECT reply timeout is
 			// ambiguous between the destination and the exit. Keep it scoped to
 			// this target+proxy instead of declaring the whole proxy unhealthy.
-			return fail(proxyCategoryTarget, "等待目标 CONNECT 响应超时", err)
+			conn.Close()
+			return nil, &proxyDialError{Category: proxyCategoryTarget, Proxy: proxyAddr, Target: target, Detail: "等待目标 CONNECT 响应超时", TargetAmbiguous: true, Err: err}
 		}
 		return fail(proxyCategoryProtocol, "读取 SOCKS5 CONNECT 响应失败", err)
 	}

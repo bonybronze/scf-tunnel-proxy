@@ -331,7 +331,8 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 				// The upstream itself is usable; only this destination failed or
 				// its CONNECT reply was inconclusive.
 				a.pool.recordClientTargetFailure(selected.ID, time.Now())
-				a.targets.providerFailed(target, selected.ID)
+				strongEvidence := proxyErr == nil || !proxyErr.TargetAmbiguous
+				a.targets.providerFailed(target, selected.ID, strongEvidence)
 				targetFailures++
 				lastTargetFailure = dialErr
 				last = dialErr
@@ -938,7 +939,7 @@ func (a *agent) stats() map[string]any {
 		"rejected_no_upstream":    a.noUpstream.Load(),
 		"cached_target_failures":  a.cachedTargetFailures.Load(),
 		"cooling_targets":         a.targets.cooling(),
-		"target_retry_policy":     "单目标首连探测；目标失败按代理退避 30 秒至 10 分钟；代理失败只影响新连接",
+		"target_retry_policy":     "目标+代理独立退避 30 秒至 10 分钟；仅 4 个不同网段明确失败后短暂熔断目标，超时和池健康分开",
 		"logging":                 logging,
 		"upstream_network":        cfg.UpstreamNetwork,
 		"socks_addr":              cfg.SOCKS,
