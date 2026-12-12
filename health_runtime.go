@@ -48,11 +48,25 @@ func (a *agent) healthBegin(due int) {
 	a.healthRuntime.State = "running"
 	a.healthRuntime.CycleStartedAt = healthTime(now)
 	a.healthRuntime.Due = due
-	a.healthRuntime.Checking = due
+	a.healthRuntime.Checking = 0
 	a.healthRuntime.LastSucceeded = 0
 	a.healthRuntime.LastFailed = 0
 	a.healthRuntime.DeferUntil = nil
 	a.healthRuntime.DeferReason = ""
+}
+
+func (a *agent) healthBaseline() {
+	a.healthMu.Lock()
+	defer a.healthMu.Unlock()
+	a.healthRuntime.State = "baseline"
+	a.healthRuntime.Checking = 0
+}
+
+func (a *agent) healthProbing(due int) {
+	a.healthMu.Lock()
+	defer a.healthMu.Unlock()
+	a.healthRuntime.State = "running"
+	a.healthRuntime.Checking = due
 }
 
 func (a *agent) healthProbeDone(succeeded bool) {

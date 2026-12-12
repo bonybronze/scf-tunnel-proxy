@@ -672,6 +672,7 @@ func (a *agent) runHealthCycle() {
 	}
 	timeout := time.Duration(cfg.Health.TimeoutSeconds) * time.Second
 	if !a.directCanaryFresh() {
+		a.healthBaseline()
 		reachable := a.canaryReachable(a.stopCtx, cfg.Health.Canaries, timeout)
 		a.recordDirectCanary(reachable)
 		if !reachable {
@@ -681,6 +682,7 @@ func (a *agent) runHealthCycle() {
 			return
 		}
 	}
+	a.healthProbing(len(due))
 	var wait sync.WaitGroup
 	for _, item := range due {
 		item := item

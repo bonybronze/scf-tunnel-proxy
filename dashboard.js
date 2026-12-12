@@ -52,7 +52,7 @@ function proxyRow(p,index){
 function renderPoolPagination(rows,totalRows){
  const total=Math.max(0,totalRows||0);poolTotalPages=Math.max(1,Math.ceil(total/poolPageSize));
  const start=total?(poolPage-1)*poolPageSize+1:0;const end=rows.length?start+rows.length-1:0;
- $('poolRange').textContent=total?'显示 '+start+'–'+end+' 条 · 共 '+total+' 条':'共 0 条';
+ $('poolRange').textContent=total?(rows.length?'显示 '+start+'–'+end+' 条 · 共 '+total+' 条':'正在读取当前页 · 共 '+total+' 条'):'共 0 条';
  $('poolPageInput').value=poolPage;$('poolPageInput').max=poolTotalPages;$('poolPageTotal').textContent='/ '+poolTotalPages+' 页';
  $('poolPrev').disabled=poolPage<=1;$('poolNext').disabled=poolPage>=poolTotalPages;$('poolPageSize').value=String(poolPageSize);
 }
@@ -64,7 +64,7 @@ function renderPoolQuality(summary){
  const chips=document.createDocumentFragment();for(const [label,value]of states){const chip=document.createElement('span');chip.textContent=label+' '+value;chips.append(chip)}$('poolStateBreakdown').replaceChildren(chips);
 }
 function renderHealthRuntime(h){
- const runtime=h||{};const state=runtime.state||'idle';let text={idle:'后台检查空闲',running:'后台检查运行中',deferred:'后台检查已延后',disabled:'后台检查已暂停'}[state]||state;
+ const runtime=h||{};const state=runtime.state||'idle';let text={idle:'后台检查空闲',baseline:'正在检查服务器本地金丝雀',running:'后台检查运行中',deferred:'后台检查已延后',disabled:'后台检查已暂停'}[state]||state;
  if(state==='running')text+=' · 检查中 '+(runtime.checking||0)+' / '+(runtime.due||0);
  if(runtime.last_succeeded||runtime.last_failed)text+=' · 最近一批成功 '+(runtime.last_succeeded||0)+' · 失败 '+(runtime.last_failed||0);
  if(runtime.last_evicted)text+=' · 淘汰 '+runtime.last_evicted;
@@ -82,6 +82,7 @@ function renderIssues(s,c){
  if(f.last_error)add('error','FOFA 发现问题：'+f.last_error);
  if(h.state==='disabled')add('warning','后台健康检查已暂停，节点证据会逐渐过期。');
  if(h.state==='deferred')add('warning','健康检查延后：'+(h.defer_reason||'等待本地网络恢复'));
+ if(h.last_direct_canary_ok===false&&h.state!=='deferred')add('warning','最近一次服务器直连 TLS 金丝雀失败；系统正在复查，恢复前不会据此判坏代理。');
  const logErrors=(logs.events_dropped||0)+(logs.event_write_errors||0)+(logs.operation_write_errors||0);if(logErrors)add('error','本地日志存在 '+logErrors+' 次丢弃或写入错误。');
  const selectable=summary.selectable??summary.eligible??0;
  if(!summary.total)add('error','代理池为空：检查 FOFA 凭据、查询和抓取结果。');
