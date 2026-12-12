@@ -207,6 +207,28 @@ func TestFofaCursorRestoreAndAdvanceCallback(t *testing.T) {
 	}
 }
 
+func TestFofaCursorAdvanceFromRestoredPageDoesNotSkip(t *testing.T) {
+	fastFofaPaging(t)
+	var requested []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = append(requested, r.URL.Query().Get("page"))
+		json.NewEncoder(w).Encode(map[string]any{"error": false, "results": []any{[]string{r.URL.Query().Get("page") + ".1.1.1", "1080", "CN", "2026-01-01 00:00:00"}}})
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	const query = `protocol="socks5"`
+	f.restoreCursor(query, 3)
+	next := 0
+	f.windowAdvance = func(_ string, page int) { next = page }
+	results, pages, err := f.search(context.Background(), fofaConfig{BaseURL: server.URL, Email: "user@example.com", APIKey: "secret", Query: query, PageSize: 1, MaxPages: 2, MaxResults: 10, TimeoutSeconds: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages != 4 || len(results) != 2 || strings.Join(requested, ",") != "3,4" || next != 5 {
+		t.Fatalf("restored window skipped pages: last=%d results=%d requests=%v next=%d", pages, len(results), requested, next)
+	}
+}
+
 func TestFofaPaginationUsesRawRowsWhenSomeAreMalformed(t *testing.T) {
 	fastFofaPaging(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

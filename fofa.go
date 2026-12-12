@@ -213,7 +213,7 @@ func (f *fofaClient) search(ctx context.Context, cfg fofaConfig) (out []fofaResu
 	defer func() {
 		// Keep the same page/API budget on every scrape, but move the window so
 		// later FOFA results are explored instead of repeating page one forever.
-		f.advanceWindow(cfg.Query, startPage+pages, exhausted, pages)
+		f.advanceWindow(cfg.Query, pages+1, exhausted, pages)
 	}()
 	for page := startPage; page < startPage+cfg.MaxPages && len(out) < cfg.MaxResults; page++ {
 		if page > startPage && !waitContext(ctx, fofaPageDelay) {
