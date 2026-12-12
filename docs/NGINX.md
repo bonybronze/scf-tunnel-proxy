@@ -22,14 +22,16 @@ apt-get update
 apt-get install -y nginx apache2-utils
 ```
 
-创建独立的网关账号。请把 `CONSOLE_PASSWORD` 换成随机密码，不要把密码写进仓库。Nginx 主配置使用 `user www-data cloudproxy;`，让 worker 能以补充组读取该文件，但不能读取应用的 0600 私钥：
+创建独立的网关账号。请把 `CONSOLE_PASSWORD` 换成随机密码，不要把密码写进仓库。数据目录使用 setgid，让应用原子创建的新文件继承 `www-data` 组；该组只能进入目录，不能列出或修改目录，其他 0600 私钥仍不可读：
 
 ```bash
+chown cloudproxy:www-data /var/lib/cloudproxypool
+chmod 2710 /var/lib/cloudproxypool
 htpasswd -bc /var/lib/cloudproxypool/nginx.htpasswd admin 'CONSOLE_PASSWORD'
-chown cloudproxy:cloudproxy /var/lib/cloudproxypool/nginx.htpasswd
+chown cloudproxy:www-data /var/lib/cloudproxypool/nginx.htpasswd
 chmod 640 /var/lib/cloudproxypool/nginx.htpasswd
 ln -s /var/lib/cloudproxypool/nginx.htpasswd /etc/nginx/cloudproxypool.htpasswd
-# /etc/nginx/nginx.conf 顶层设置为：user www-data cloudproxy;
+# /etc/nginx/nginx.conf 保持发行版默认：user www-data;
 ```
 
 修改 cloudproxy 基础配置：
@@ -83,7 +85,7 @@ curl --user 'APP_USER:APP_PASSWORD' http://127.0.0.1:8082/api/stats
 
 ```bash
 htpasswd -b /var/lib/cloudproxypool/nginx.htpasswd admin 'NEW_RANDOM_PASSWORD'
-chown cloudproxy:cloudproxy /var/lib/cloudproxypool/nginx.htpasswd
+chown cloudproxy:www-data /var/lib/cloudproxypool/nginx.htpasswd
 chmod 640 /var/lib/cloudproxypool/nginx.htpasswd
 ```
 
