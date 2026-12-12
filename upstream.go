@@ -123,9 +123,15 @@ func dialUpstreamProxy(ctx context.Context, network, host string, port int, targ
 	rep, err := readSOCKS5Reply(conn)
 	if err != nil {
 		if isTimeout(err) {
-			return fail(proxyCategoryTimeout, "等待 SOCKS5 CONNECT 响应超时", err)
+			// Once method negotiation succeeded, a CONNECT reply timeout is
+			// ambiguous between the destination and the exit. Keep it scoped to
+			// this target+proxy instead of declaring the whole proxy unhealthy.
+			return fail(proxyCategoryTarget, "等待目标 CONNECT 响应超时", err)
 		}
 		return fail(proxyCategoryProtocol, "读取 SOCKS5 CONNECT 响应失败", err)
+	}
+	if rep == 7 {
+		return fail(proxyCategoryProtocol, "代理不支持 SOCKS5 CONNECT", nil)
 	}
 	if rep != 0 {
 		return fail(proxyCategoryTarget, socks5ReplyDetail(rep), nil)
@@ -231,20 +237,29 @@ func isTimeout(err error) bool {
 // and complete a certificate-validating TLS handshake. A TCP-only probe would
 // treat broken or intercepting proxies as healthy.
 func checkTLSThroughProxy(ctx context.Context, network, host string, port int, canaries []string, timeout time.Duration) (time.Duration, error) {
+	if len(canaries) == 0 {
+		return 0, &proxyDialError{Category: proxyCategoryProtocol, Proxy: net.JoinHostPort(host, strconv.Itoa(port)), Detail: "没有健康检查目标"}
+	}
+	started := time.Now()
+	overall, cancelOverall := context.WithTimeout(ctx, timeout)
+	defer cancelOverall()
+	perCanary := timeout / time.Duration(len(canaries))
+	if perCanary < 100*time.Millisecond {
+		perCanary = 100 * time.Millisecond
+	}
 	var last error
 	for _, canary := range canaries {
-		start := time.Now()
-		cctx, cancel := context.WithTimeout(ctx, timeout)
-		conn, err := dialUpstreamProxy(cctx, network, host, port, canary, timeout)
+		attempt, cancel := context.WithTimeout(overall, perCanary)
+		conn, err := dialUpstreamProxy(attempt, network, host, port, canary, perCanary)
 		if err == nil {
 			canaryHost, _, _ := net.SplitHostPort(canary)
 			tlsConn := tls.Client(conn, &tls.Config{ServerName: canaryHost, MinVersion: tls.VersionTLS12, RootCAs: canaryRootCAs})
-			tlsConn.SetDeadline(time.Now().Add(timeout))
-			err = tlsConn.HandshakeContext(cctx)
+			tlsConn.SetDeadline(time.Now().Add(perCanary))
+			err = tlsConn.HandshakeContext(attempt)
 			if err == nil {
 				tlsConn.Close()
 				cancel()
-				return time.Since(start), nil
+				return time.Since(started), nil
 			}
 			conn.Close()
 			last = &proxyDialError{Category: proxyCategoryTLS, Proxy: net.JoinHostPort(host, strconv.Itoa(port)), Target: canary, Detail: "TLS 证书或握手校验失败", Err: err}
@@ -252,9 +267,16 @@ func checkTLSThroughProxy(ctx context.Context, network, host string, port int, c
 			last = err
 		}
 		cancel()
+		var proxyErr *proxyDialError
+		if errors.As(last, &proxyErr) && (proxyErr.Category == proxyCategoryAuth || proxyErr.Category == proxyCategoryConnect || proxyErr.Category == proxyCategoryProtocol) {
+			break
+		}
+		if overall.Err() != nil {
+			break
+		}
 	}
 	if last == nil {
-		last = &proxyDialError{Category: proxyCategoryProtocol, Proxy: net.JoinHostPort(host, strconv.Itoa(port)), Detail: "没有健康检查目标"}
+		last = &proxyDialError{Category: proxyCategoryTimeout, Proxy: net.JoinHostPort(host, strconv.Itoa(port)), Detail: "健康检查超时", Err: overall.Err()}
 	}
 	return 0, last
 }
@@ -263,25 +285,37 @@ func checkTLSThroughProxy(ctx context.Context, network, host string, port int, c
 // any canary, a sweep of proxy failures is inconclusive and must not be used to
 // mark the whole pool unhealthy.
 func directCanaryReachable(ctx context.Context, canaries []string, timeout time.Duration) bool {
+	if len(canaries) == 0 {
+		return false
+	}
+	overall, cancelOverall := context.WithTimeout(ctx, timeout)
+	defer cancelOverall()
+	perCanary := timeout / time.Duration(len(canaries))
+	if perCanary < 100*time.Millisecond {
+		perCanary = 100 * time.Millisecond
+	}
 	for _, canary := range canaries {
 		host, _, err := net.SplitHostPort(canary)
 		if err != nil {
 			continue
 		}
-		cctx, cancel := context.WithTimeout(ctx, timeout)
-		dialer := &net.Dialer{Timeout: timeout}
-		conn, err := dialer.DialContext(cctx, "tcp", canary)
+		attempt, cancel := context.WithTimeout(overall, perCanary)
+		dialer := &net.Dialer{Timeout: perCanary}
+		conn, err := dialer.DialContext(attempt, "tcp", canary)
 		if err != nil {
 			cancel()
 			continue
 		}
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: canaryRootCAs})
-		tlsConn.SetDeadline(time.Now().Add(timeout))
-		err = tlsConn.HandshakeContext(cctx)
+		tlsConn.SetDeadline(time.Now().Add(perCanary))
+		err = tlsConn.HandshakeContext(attempt)
 		tlsConn.Close()
 		cancel()
 		if err == nil {
 			return true
+		}
+		if overall.Err() != nil {
+			break
 		}
 	}
 	return false

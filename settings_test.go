@@ -68,6 +68,33 @@ func TestSettingsNeverReturnsSecretsAndPreservesFOFAKey(t *testing.T) {
 	}
 }
 
+func TestSettingsExplicitZeroFOFAAgeSurvivesSaveAndReload(t *testing.T) {
+	c, a := setupTest(t)
+	h := dashboardHandler(c, a)
+	s := editableSettings(a)
+	s.Fofa.MaxAgeDays = 0
+	if w := settingsRequest(t, h, c, s, a.csrf, ""); w.Code != 200 {
+		t.Fatalf("save zero age = %d: %s", w.Code, w.Body.String())
+	}
+	if got := a.config().Fofa.MaxAgeDays; got != 0 {
+		t.Fatalf("explicit zero was replaced by a default: %d", got)
+	}
+	reloaded, err := readSettings(withDefaults(agentConfig{SettingsPath: c.settingsPath(), DataDir: c.dataDir()}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Fofa.MaxAgeDays != 0 {
+		t.Fatalf("zero age did not survive reload: %d", reloaded.Fofa.MaxAgeDays)
+	}
+	var omitted fofaConfig
+	if err := json.Unmarshal([]byte(`{"query":"protocol=\"socks5\""}`), &omitted); err != nil {
+		t.Fatal(err)
+	}
+	if got := withDefaults(agentConfig{Fofa: omitted}).Fofa.MaxAgeDays; got != 30 {
+		t.Fatalf("omitted age did not receive default: %d", got)
+	}
+}
+
 func TestSettingsRequireCSRFAndSameOrigin(t *testing.T) {
 	c, a := setupTest(t)
 	h := dashboardHandler(c, a)

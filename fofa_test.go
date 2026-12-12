@@ -167,6 +167,51 @@ func TestFofaRetriesOneRateLimit(t *testing.T) {
 	}
 }
 
+func TestFofaRotatesPageWindowWithoutIncreasingBudget(t *testing.T) {
+	fastFofaPaging(t)
+	var pages []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		results := []any{[]string{"1.1.1.1", "1080", "CN", "2026-01-01 00:00:00"}, []string{"2.2.2.2", "1080", "CN", "2026-01-01 00:00:00"}}
+		if page == "2" {
+			results = []any{[]string{"3.3.3.3", "1080", "CN", "2026-01-01 00:00:00"}}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"error": false, "results": results})
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	cfg := fofaConfig{BaseURL: server.URL, Email: "user@example.com", APIKey: "secret", Query: `protocol="socks5"`, PageSize: 2, MaxPages: 1, MaxResults: 10, TimeoutSeconds: 2}
+	for i := 0; i < 3; i++ {
+		if _, _, err := f.search(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Join(pages, ",") != "1,2,1" {
+		t.Fatalf("FOFA page window did not rotate and wrap: %v", pages)
+	}
+}
+
+func TestFofaPaginationUsesRawRowsWhenSomeAreMalformed(t *testing.T) {
+	fastFofaPaging(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		results := []any{[]string{"1.1.1.1", "1080", "CN", "2026-01-01 00:00:00"}, "not-an-address"}
+		if r.URL.Query().Get("page") == "2" {
+			results = []any{[]string{"2.2.2.2", "1080", "CN", "2026-01-01 00:00:00"}}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"error": false, "results": results})
+	}))
+	defer server.Close()
+	f := newFofaClient()
+	results, pages, err := f.search(context.Background(), fofaConfig{BaseURL: server.URL, Email: "user@example.com", APIKey: "secret", Query: `protocol="socks5"`, PageSize: 2, MaxPages: 2, MaxResults: 10, TimeoutSeconds: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages != 2 || len(results) != 2 {
+		t.Fatalf("malformed row prematurely stopped pagination: pages=%d results=%d", pages, len(results))
+	}
+}
+
 func TestFofaErrorsRedactURLEncodedCredentials(t *testing.T) {
 	cfg := fofaConfig{Email: "user+tag@example.com", APIKey: "a/b+c=d"}
 	raw := `Get "https://fofa.info/api/v1/search/all?email=user%2Btag%40example.com&key=a%2Fb%2Bc%3Dd&page=6": context deadline exceeded`

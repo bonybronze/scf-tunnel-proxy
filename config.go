@@ -37,6 +37,26 @@ type fofaConfig struct {
 	MinRefreshMinutes int    `json:"min_refresh_minutes"`
 	TimeoutSeconds    int    `json:"timeout_seconds"`
 	MaxAgeDays        int    `json:"max_age_days"`
+	maxAgeSet         bool
+}
+
+// UnmarshalJSON preserves the difference between an omitted max_age_days and
+// an explicit zero, which intentionally disables FOFA age filtering.
+func (c *fofaConfig) UnmarshalJSON(raw []byte) error {
+	type plain fofaConfig
+	var decoded plain
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	*c = fofaConfig(decoded)
+	_, c.maxAgeSet = fields["max_age_days"]
+	return nil
 }
 
 // healthConfig controls the background SOCKS5 + TLS canary checks.
@@ -150,7 +170,7 @@ func withDefaults(c agentConfig) agentConfig {
 		c.Fofa.BaseURL = "https://fofa.info"
 	}
 	if c.Fofa.Query == "" {
-		c.Fofa.Query = `protocol="socks5"`
+		c.Fofa.Query = `protocol="socks5" && banner="Method:No Authentication"`
 	}
 	if c.Fofa.PageSize == 0 {
 		c.Fofa.PageSize = 1000
@@ -170,7 +190,7 @@ func withDefaults(c agentConfig) agentConfig {
 	if c.Fofa.TimeoutSeconds == 0 {
 		c.Fofa.TimeoutSeconds = 20
 	}
-	if c.Fofa.MaxAgeDays == 0 {
+	if c.Fofa.MaxAgeDays == 0 && !c.Fofa.maxAgeSet {
 		c.Fofa.MaxAgeDays = 30
 	}
 	if c.Health.IntervalSeconds == 0 {

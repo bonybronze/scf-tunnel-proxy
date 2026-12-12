@@ -28,6 +28,7 @@ type connectionEvent struct {
 	Region        string              `json:"region"`
 	Started       time.Time           `json:"started"`
 	Connected     *time.Time          `json:"connected,omitempty"`
+	ConnectMS     int64               `json:"connect_ms,omitempty"`
 	Ended         *time.Time          `json:"ended,omitempty"`
 	Uploaded      int64               `json:"uploaded"`
 	Downloaded    int64               `json:"downloaded"`
@@ -37,9 +38,12 @@ type connectionEvent struct {
 }
 
 type connectionAttempt struct {
-	Region  string    `json:"region"`
-	Started time.Time `json:"started"`
-	Error   string    `json:"error,omitempty"`
+	Region     string     `json:"region"`
+	Started    time.Time  `json:"started"`
+	Ended      *time.Time `json:"ended,omitempty"`
+	DurationMS int64      `json:"duration_ms,omitempty"`
+	Succeeded  bool       `json:"succeeded"`
+	Error      string     `json:"error,omitempty"`
 }
 
 type connectionLog struct {
@@ -150,7 +154,11 @@ func (r *connectionRecord) attemptError(err error) {
 	if err != nil {
 		r.update(func(e *connectionEvent) {
 			if len(e.Attempts) > 0 {
-				e.Attempts[len(e.Attempts)-1].Error = r.log.clean(err.Error())
+				attempt := &e.Attempts[len(e.Attempts)-1]
+				attempt.Error = r.log.clean(err.Error())
+				now := time.Now()
+				attempt.Ended = &now
+				attempt.DurationMS = now.Sub(attempt.Started).Milliseconds()
 			}
 		})
 	}
@@ -164,6 +172,13 @@ func (r *connectionRecord) connected(region string) {
 		e.Region = r.log.clean(region)
 		e.State = "connected"
 		if !already {
+			e.ConnectMS = t.Sub(e.Started).Milliseconds()
+			if len(e.Attempts) > 0 {
+				attempt := &e.Attempts[len(e.Attempts)-1]
+				attempt.Ended = &t
+				attempt.DurationMS = t.Sub(attempt.Started).Milliseconds()
+				attempt.Succeeded = true
+			}
 			r.log.sink.record("connection.connected", *e)
 		}
 	})
@@ -439,7 +454,14 @@ func (a *agent) poolActionHandler(w http.ResponseWriter, r *http.Request) {
 	case "delete":
 		ok = a.pool.remove(payload.ID)
 	case "check":
+		if a.config().Health.Disabled {
+			http.Error(w, "后台健康检查已暂停；请先在设置中启用", http.StatusBadRequest)
+			return
+		}
 		ok = a.pool.forceCheck(payload.ID)
+		if ok {
+			a.wakeHealth()
+		}
 	default:
 		http.Error(w, "未知操作", 400)
 		return
@@ -474,6 +496,11 @@ func (a *agent) checkHandler(w http.ResponseWriter, r *http.Request) {
 	if !authorizeManagementMutation(w, r, a.csrf) {
 		return
 	}
+	if a.config().Health.Disabled {
+		http.Error(w, "后台健康检查已暂停；请先在设置中启用", http.StatusBadRequest)
+		return
+	}
 	scheduled := a.pool.forceCheckAll()
-	json.NewEncoder(w).Encode(map[string]any{"scheduled": scheduled})
+	a.wakeHealth()
+	json.NewEncoder(w).Encode(map[string]any{"scheduled": scheduled, "started": true})
 }

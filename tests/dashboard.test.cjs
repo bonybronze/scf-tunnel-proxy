@@ -34,7 +34,7 @@ test('pool distinguishes entry uptime, selectable proxies and successful health 
  assert.match(get('poolHealth').textContent,/暂无可用节点/);assert.match(get('uptime').textContent,/1 天 1 小时 1 分钟/);assert.equal(get('poolCount').textContent,'0');assert.equal(get('nodes').children[0].children[2].children[0].textContent,'等待验证');
  stats.pool.eligible=1;stats.pool.healthy=1;stats.pool.readiness='ready';stats.pool.below_target=false;rows[0].status='healthy';rows[0].last_success=new Date().toISOString();rows[0].latency_ms=88;
  vm.runInContext('renderPool(stats,rows,1)',ctx);
- assert.match(get('poolHealth').textContent,/可用节点达到目标/);assert.notEqual(get('nodes').children[0].children[11].textContent,'—');assert.equal(get('nodes').children[0].children[5].textContent,'88 ms');
+ assert.match(get('poolHealth').textContent,/可用节点达到目标/);assert.notEqual(get('nodes').children[0].children[11].textContent,'—');assert.match(get('nodes').children[0].children[5].textContent,/探测 88 ms/);
 });
 test('empty pool explains how FOFA discovery starts the pool',()=>{
  const {ctx,get}=page();ctx.stats={uptime_seconds:0,version:'test',pool:{readiness:'empty',eligible:0,healthy:0,total:0,min_healthy:100,below_target:true},pool_settings:{selection:'weighted',max_per_proxy:4,min_healthy:100}};
@@ -46,13 +46,14 @@ test('pool table shows every proxy field and paginates the complete result set',
  const {ctx,get}=page();
  const stamp='2026-12-12T01:02:03Z';
  const stats={pool:{readiness:'ready',eligible:225,healthy:220,total:5000,min_healthy:100,below_target:false},pool_settings:{selection:'weighted',max_per_proxy:4,min_healthy:100}};
- const proxy={id:'1.2.3.4:1080',host:'1.2.3.4',port:1080,country:'CN',source:'fofa',status:'degraded',disabled:false,successes:12,failures:3,consecutive_failures:2,latency_ms:88,active:4,added_at:stamp,last_seen_at:stamp,last_checked:stamp,last_success:stamp,last_failure:stamp,next_check:stamp,blocked_until:stamp,last_error_category:'upstream',last_error:'complete raw error <script>bad()</script>'};
+ const proxy={id:'1.2.3.4:1080',host:'1.2.3.4',port:1080,country:'CN',source:'fofa',source_updated_at:stamp,status:'degraded',disabled:false,checking:true,selectable:false,selection_block_reason:'失败冷却中',successes:12,failures:3,consecutive_failures:2,latency_ms:88,active:4,added_at:stamp,last_seen_at:stamp,last_checked:stamp,last_success:stamp,last_failure:stamp,next_check:stamp,blocked_until:stamp,client_successes:8,client_failures:1,client_latency_ms:35,last_client_success:stamp,last_client_failure:stamp,last_error_category:'upstream',last_error:'complete raw error <script>bad()</script>'};
  const rows=Array.from({length:50},()=>({...proxy}));
  vm.runInContext('poolPage=2;poolPageSize=50;renderPool(stats,rows,5000)',Object.assign(ctx,{stats,rows}));
  assert.equal(get('poolCount').textContent,'225');assert.doesNotMatch(get('poolCount').textContent,/\//);
- assert.match(get('poolCountDetail').textContent,/220.*5000.*100/);assert.equal(get('poolRange').textContent,'显示 51–100 条 · 共 5000 条');assert.equal(get('poolPageTotal').textContent,'/ 100 页');
+ assert.match(get('poolCountDetail').textContent,/220.*5000.*100/);assert.equal(get('poolRange').textContent,'显示 51–100 条 · 共 5000 条');assert.equal(get('poolPageTotal').textContent,'/ 100 页');assert.equal(get('poolQuality').children.length,4);assert.equal(get('poolStateBreakdown').children.length,9);
  assert.equal(get('nodes').children.length,50);const cells=get('nodes').children[0].children;
- assert.equal(cells[0].textContent,'51');assert.equal(cells[1].textContent,proxy.id);assert.equal(cells[3].textContent,'CN');assert.equal(cells[4].textContent,'fofa');assert.equal(cells[6].textContent,'4');assert.equal(cells[7].textContent,'12 / 3 / 2');
+ assert.equal(cells[0].textContent,'51');assert.equal(cells[1].textContent,proxy.id);assert.equal(cells[3].textContent,'CN');assert.equal(cells[4].textContent,'fofa');assert.equal(cells[5].textContent,'探测 88 ms · 首连 35 ms');assert.equal(cells[6].textContent,'4 / 4');assert.equal(cells[7].textContent,'探测 12 / 3 / 2 · 客户端 8 / 1');
+ assert.match(cells[2].children[0].textContent,/失败冷却中 · 检查中/);assert.match(cells[9].textContent,/FOFA .* · 发现 /);assert.match(cells[11].textContent,/探测 .* · 客户端 /);
  for(const index of [8,9,10,11,12,13,14])assert.notEqual(cells[index].textContent,'—');
  assert.equal(cells[15].textContent,'upstream');assert.equal(cells[16].textContent,proxy.last_error);assert.equal(cells[17].children.length,3);
  get('poolNext').onclick();assert.equal(vm.runInContext('poolPage',ctx),3);assert.match(vm.runInContext('poolURL()',ctx),/offset=100/);
@@ -64,7 +65,23 @@ test('pool zero timestamps stay blank instead of showing year one',()=>{
  const {ctx,get}=page();const stats={pool:{readiness:'blocked',eligible:0,healthy:0,total:1,min_healthy:100},pool_settings:{}};
  const rows=[{id:'1.1.1.1:1080',status:'unknown',last_success:'0001-01-01T00:00:00Z',last_checked:'0001-01-01T00:00:00Z'}];
  vm.runInContext('renderPool(stats,rows,1)',Object.assign(ctx,{stats,rows}));
- assert.equal(get('nodes').children[0].children[10].textContent,'—');assert.equal(get('nodes').children[0].children[11].textContent,'—');
+ assert.equal(get('nodes').children[0].children[10].textContent,'—');assert.equal(get('nodes').children[0].children[11].textContent,'探测 — · 客户端 —');assert.doesNotMatch(get('nodes').children[0].children[11].textContent,/0001/);
+});
+
+test('issue localization keeps independent failures visible and reports a healthy baseline',()=>{
+ const {ctx,get}=page();
+ const stats={pool:{total:10,eligible:3,selectable:0,healthy:3,unknown:4,cooling:2,stale:1,saturated:0,min_healthy:100,below_target:true},fofa:{last_error:'HTTP 429'},health_runtime:{state:'deferred',defer_reason:'本地金丝雀不可达'},logging:{events_dropped:1},pool_save_error:'disk full'};
+ vm.runInContext('renderIssues(stats,{omitted:2})',Object.assign(ctx,{stats}));
+ const issues=get('issueList').children;assert.equal(issues.length,6);assert.match(issues[0].textContent,/disk full/);assert.match(issues[1].textContent,/省略 2/);assert.match(issues[2].textContent,/HTTP 429/);assert.match(issues[3].textContent,/金丝雀/);assert.match(issues[5].textContent,/没有可选节点/);
+ const healthy={pool:{total:5,eligible:5,selectable:5,healthy:5,min_healthy:1,below_target:false},fofa:{},health_runtime:{state:'idle'},logging:{}};
+ vm.runInContext('renderIssues(healthy,{})',Object.assign(ctx,{healthy}));assert.equal(get('issueList').children.length,1);assert.match(get('issueList').children[0].textContent,/未发现/);
+});
+
+test('established filter includes closed TCP connections and search covers earlier attempts',()=>{
+ const {ctx,get}=page();const stamp=new Date().toISOString();
+ ctx.rows=[{id:1,source:'client',target:'example.org:443',protocol:'SOCKS5',started:stamp,connected:stamp,connect_ms:42,ended:stamp,state:'closed',uploaded:1,downloaded:2,attempts:[{region:'9.9.9.9:1080',started:stamp,succeeded:true,duration_ms:42}]},{id:2,source:'client',target:'example.net:443',protocol:'SOCKS5',started:stamp,state:'failed',error:'failed',attempts:[]}];
+ vm.runInContext('data=rows;render()',Object.assign(ctx,{rows:ctx.rows}));get('state').value='connected';vm.runInContext('render()',ctx);assert.equal(get('rows').children.length,1);assert.match(get('rows').children[0].children[4].textContent,/首连 42 ms/);
+ get('state').value='all';get('search').value='9.9.9.9';vm.runInContext('render()',ctx);assert.equal(get('rows').children.length,1);get('rows').children[0].onclick();assert.match(get('detailText').textContent,/成功 · 42 ms/);
 });
 
 test('settings script initializes and navigation opens the editable page',()=>{

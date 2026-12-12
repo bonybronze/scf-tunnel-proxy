@@ -114,6 +114,9 @@ func TestSOCKSEndToEndThroughPool(t *testing.T) {
 	if rows[0].Connected == nil || rows[0].State != "closed" || rows[0].Uploaded == 0 || rows[0].Downloaded == 0 {
 		t.Fatalf("connection record = %+v", rows[0])
 	}
+	if len(rows[0].Attempts) != 1 || !rows[0].Attempts[0].Succeeded || rows[0].Attempts[0].Ended == nil {
+		t.Fatalf("successful attempt evidence = %+v", rows[0].Attempts)
+	}
 	if a.success.Load() != 1 || a.active.Load() != 0 {
 		t.Fatalf("success=%d active=%d", a.success.Load(), a.active.Load())
 	}

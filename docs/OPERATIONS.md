@@ -53,8 +53,8 @@ sudo systemctl enable --now scf-tunnel-proxy scf-tunnel-proxy-watchdog.timer
 
 - 后台按 `fofa.interval_minutes` 抓取；失焦的自动抓取不会因为页面关闭而停止。
 - 后台按 `health.interval_seconds` 检查到期节点；并发受 `health.concurrency` 限制。
-- 页面“立即抓取”受 `min_refresh_minutes` 限制；“立即检查”只把到期节点提前，不会无限并发。
-- 池低于 `min_healthy` 时页面显示降级，并触发更积极的检查/抓取。
+- 页面“立即抓取”受 `min_refresh_minutes` 限制；“立即检查”立即唤醒后台调度，但仍受检查并发限制。
+- 池低于 `min_healthy` 时页面显示降级，并优先检查待验证候选；FOFA 抓取频率只由显式配置决定。
 - 删除或停用节点只影响新连接，不迁移已有连接。
 - `pool.json` 损坏时会被改名为 `.corrupt-*` 备份，服务以空池启动；修好后由 FOFA 重新补充。
 

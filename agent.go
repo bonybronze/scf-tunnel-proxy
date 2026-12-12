@@ -24,9 +24,11 @@ import (
 // SOCKS5 reply. Once a success reply is sent, the TCP stream stays on exactly
 // that upstream for its whole lifetime; application bytes are never replayed.
 const (
-	dialTimeout        = 15 * time.Second
+	dialTimeout        = 8 * time.Second
+	maxDialDuration    = 20 * time.Second
 	queueWait          = 5 * time.Second
 	maxDialAttempts    = 3
+	maxDialSelections  = 8
 	maxSessionSeconds  = 7200
 	idleSessionSeconds = 900
 )
@@ -60,6 +62,11 @@ type agent struct {
 	cachedTargetFailures atomic.Uint64
 
 	logs *runtimeLogs
+
+	healthMu        sync.RWMutex
+	healthRuntime   healthRuntimeStatus
+	healthWake      chan struct{}
+	canaryReachable func(context.Context, []string, time.Duration) bool
 }
 
 func newAgent(c agentConfig) (*agent, error) {
@@ -76,17 +83,19 @@ func newAgent(c agentConfig) (*agent, error) {
 	}
 	stopCtx, cancel := context.WithCancel(context.Background())
 	a := &agent{
-		started:      time.Now(),
-		csrf:         newCSRF(),
-		rejectionLog: log.New(os.Stderr, "proxy_reject ", log.LstdFlags),
-		connections:  newConnectionLog(c),
-		targets:      newTargetPolicy(),
-		pool:         pool,
-		fofa:         newFofaClient(),
-		live:         make(map[net.Conn]struct{}),
-		slots:        make(chan struct{}, limit),
-		stopCtx:      stopCtx,
-		cancel:       cancel,
+		started:         time.Now(),
+		csrf:            newCSRF(),
+		rejectionLog:    log.New(os.Stderr, "proxy_reject ", log.LstdFlags),
+		connections:     newConnectionLog(c),
+		targets:         newTargetPolicy(),
+		pool:            pool,
+		fofa:            newFofaClient(),
+		live:            make(map[net.Conn]struct{}),
+		slots:           make(chan struct{}, limit),
+		stopCtx:         stopCtx,
+		cancel:          cancel,
+		healthWake:      make(chan struct{}, 1),
+		canaryReachable: directCanaryReachable,
 	}
 	a.configValue.Store(&c)
 	return a, nil
@@ -131,12 +140,32 @@ func (a *agent) shutdown() {
 	log.Printf("proxy_shutdown active=%d", a.active.Load())
 }
 
+func upstreamAttemptTimeout(selected *selectedProxy) time.Duration {
+	latency := selected.ClientLatencyMS
+	if latency <= 0 {
+		latency = selected.LatencyMS
+	}
+	if latency <= 0 {
+		return 6 * time.Second
+	}
+	timeout := time.Duration(latency)*time.Millisecond*3 + 750*time.Millisecond
+	if timeout < 2*time.Second {
+		return 2 * time.Second
+	}
+	if timeout > dialTimeout {
+		return dialTimeout
+	}
+	return timeout
+}
+
 func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	record := recordFrom(ctx)
 	if record != nil {
 		record.target(address, "queued")
 	}
 	cfg := a.config()
+	ctx, cancel := context.WithTimeout(ctx, maxDialDuration)
+	defer cancel()
 	target, err := normalizeTarget(address)
 	if err != nil {
 		return nil, err
@@ -204,8 +233,9 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 	defer func() { releaseProbe(probeResult) }()
 
 	tried := make(map[string]bool)
+	dialAttempts := 0
 	var last error
-	for attempt := 0; attempt < maxDialAttempts; attempt++ {
+	for selections := 0; selections < maxDialSelections && dialAttempts < maxDialAttempts; selections++ {
 		selected := a.pool.selectProxy(tried, time.Now())
 		if selected == nil {
 			break
@@ -215,11 +245,12 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 			a.pool.release(selected.ID)
 			continue
 		}
+		dialAttempts++
 		if record != nil {
 			record.attempt(selected.ID)
 		}
 		start := time.Now()
-		conn, dialErr := dialUpstreamProxy(ctx, cfg.UpstreamNetwork, selected.Host, selected.Port, target, dialTimeout)
+		conn, dialErr := dialUpstreamProxy(ctx, cfg.UpstreamNetwork, selected.Host, selected.Port, target, upstreamAttemptTimeout(selected))
 		if dialErr != nil {
 			a.failed.Add(1)
 			a.pool.release(selected.ID)
@@ -233,7 +264,9 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 				record.attemptError(fmt.Errorf("%s", summary))
 			}
 			if category == proxyCategoryTarget {
-				// The upstream itself is usable; only this destination failed.
+				// The upstream itself is usable; only this destination failed or
+				// its CONNECT reply was inconclusive.
+				a.pool.recordClientTargetFailure(selected.ID, time.Now())
 				a.targets.providerFailed(target, selected.ID)
 				last = dialErr
 				probeResult = dialErr
@@ -242,7 +275,7 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			a.pool.recordFailure(selected.ID, category, summary, time.Now(),
+			a.pool.recordClientProxyFailure(selected.ID, category, summary, time.Now(),
 				time.Duration(cfg.Health.CooldownSeconds)*time.Second,
 				time.Duration(cfg.Health.MaxBackoffSeconds)*time.Second,
 				cfg.Health.FailureThreshold)
@@ -254,8 +287,7 @@ func (a *agent) dial(ctx context.Context, network, address string) (net.Conn, er
 			continue
 		}
 		now := time.Now()
-		next := now.Add(time.Duration(cfg.Health.IntervalSeconds) * time.Second)
-		a.pool.recordClientSuccess(selected.ID, time.Since(start), next, now)
+		a.pool.recordClientSuccess(selected.ID, time.Since(start), now)
 		a.targets.providerSucceeded(target, selected.ID)
 		a.success.Add(1)
 		a.active.Add(1)
@@ -350,6 +382,10 @@ func (a *agent) handleSOCKS(conn net.Conn) {
 		return
 	}
 	record.target(target, "queued")
+	// Negotiation has its own short deadline. The connect phase gets one
+	// coherent overall budget so a late upstream cannot succeed after the
+	// client socket has already expired.
+	conn.SetDeadline(time.Now().Add(maxDialDuration + 5*time.Second))
 	ctx := context.WithValue(context.Background(), connectionContextKey{}, record)
 	remote, err := a.dial(ctx, "tcp", target)
 	if err != nil {
@@ -597,13 +633,15 @@ func closeWrite(conn net.Conn) {
 }
 
 func (a *agent) healthLoop() {
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-a.stopCtx.Done():
 			return
 		case <-ticker.C:
+			a.runHealthCycle()
+		case <-a.healthWake:
 			a.runHealthCycle()
 		}
 	}
@@ -612,23 +650,36 @@ func (a *agent) healthLoop() {
 func (a *agent) runHealthCycle() {
 	cfg := a.config()
 	if cfg.Health.Disabled {
+		a.healthDisabled()
 		return
 	}
 	now := time.Now()
 	due := a.pool.due(now, cfg.Health.Concurrency)
 	if len(due) == 0 {
-		a.pool.evict(now, cfg.Health)
+		a.healthIdle(a.pool.evict(now, cfg.Health))
+		return
+	}
+	remaining := a.healthDeferRemaining()
+	a.healthBegin(len(due))
+	ids := make([]string, 0, len(due))
+	for _, item := range due {
+		ids = append(ids, item.ID)
+	}
+	if remaining > 0 {
+		a.pool.deferChecks(ids, remaining)
+		a.healthDeferred(len(due), remaining, "等待服务器本地网络恢复后重新检查")
 		return
 	}
 	timeout := time.Duration(cfg.Health.TimeoutSeconds) * time.Second
-	if len(due) >= 4 && !directCanaryReachable(a.stopCtx, cfg.Health.Canaries, timeout) {
-		ids := make([]string, 0, len(due))
-		for _, item := range due {
-			ids = append(ids, item.ID)
+	if !a.directCanaryFresh() {
+		reachable := a.canaryReachable(a.stopCtx, cfg.Health.Canaries, timeout)
+		a.recordDirectCanary(reachable)
+		if !reachable {
+			a.pool.deferChecks(ids, 60*time.Second)
+			a.healthDeferred(len(due), 60*time.Second, "服务器直连 TLS 金丝雀失败；未将这些失败计入代理")
+			log.Printf("health_probe_deferred reason=local_canary_unreachable count=%d", len(due))
+			return
 		}
-		a.pool.deferChecks(ids, 60*time.Second)
-		log.Printf("health_probe_deferred reason=local_canary_unreachable count=%d", len(due))
-		return
 	}
 	var wait sync.WaitGroup
 	for _, item := range due {
@@ -641,12 +692,23 @@ func (a *agent) runHealthCycle() {
 		}()
 	}
 	wait.Wait()
-	a.pool.evict(time.Now(), cfg.Health)
+	a.healthFinish(a.pool.evict(time.Now(), cfg.Health))
+}
+
+func nextProbeTime(now time.Time, interval time.Duration, id string) time.Time {
+	// Deterministic per-node jitter spreads expiry and avoids a herd after a
+	// large FOFA import or service restart. It stays well inside staleAfter.
+	var hash uint32 = 2166136261
+	for i := 0; i < len(id); i++ {
+		hash ^= uint32(id[i])
+		hash *= 16777619
+	}
+	factor := 0.8 + float64(hash%4000)/10000
+	return now.Add(time.Duration(float64(interval) * factor))
 }
 
 func (a *agent) probeUpstream(item dueProxy, cfg agentConfig, timeout time.Duration) {
-	start := time.Now()
-	_, err := checkTLSThroughProxy(a.stopCtx, cfg.UpstreamNetwork, item.Host, item.Port, cfg.Health.Canaries, timeout)
+	latency, err := checkTLSThroughProxy(a.stopCtx, cfg.UpstreamNetwork, item.Host, item.Port, cfg.Health.Canaries, timeout)
 	now := time.Now()
 	if err != nil {
 		category := proxyCategoryTimeout
@@ -658,10 +720,12 @@ func (a *agent) probeUpstream(item dueProxy, cfg agentConfig, timeout time.Durat
 			time.Duration(cfg.Health.CooldownSeconds)*time.Second,
 			time.Duration(cfg.Health.MaxBackoffSeconds)*time.Second,
 			cfg.Health.FailureThreshold)
+		a.healthProbeDone(false)
 		return
 	}
-	next := now.Add(time.Duration(cfg.Health.IntervalSeconds) * time.Second)
-	a.pool.recordSuccess(item.ID, time.Since(start), next, now)
+	next := nextProbeTime(now, time.Duration(cfg.Health.IntervalSeconds)*time.Second, item.ID)
+	a.pool.recordSuccess(item.ID, latency, next, now)
+	a.healthProbeDone(true)
 }
 
 func (a *agent) scrapeLoop() {
@@ -693,8 +757,8 @@ func (a *agent) scrapeLoop() {
 
 func (a *agent) triggerScrape(manual bool) error {
 	cfg := a.config()
-	if !cfg.Fofa.Enabled {
-		return fmt.Errorf("FOFA 抓取未启用")
+	if !manual && !cfg.Fofa.Enabled {
+		return fmt.Errorf("FOFA 自动抓取未启用")
 	}
 	if cfg.Fofa.Email == "" || cfg.Fofa.APIKey == "" {
 		return fmt.Errorf("请先保存 FOFA 邮箱和 API Key")
@@ -719,17 +783,24 @@ func (a *agent) triggerScrape(manual bool) error {
 }
 
 func (a *agent) runScrape(cfg agentConfig) {
-	ctx, cancel := context.WithTimeout(a.stopCtx, time.Duration(cfg.Fofa.TimeoutSeconds)*time.Second)
+	pageTimeout := time.Duration(cfg.Fofa.TimeoutSeconds) * time.Second
+	wholeTimeout := time.Duration(cfg.Fofa.MaxPages+1)*pageTimeout + time.Duration(cfg.Fofa.MaxPages)*fofaPageDelay + fofaRetryDelay
+	if wholeTimeout > 15*time.Minute {
+		wholeTimeout = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(a.stopCtx, wholeTimeout)
 	defer cancel()
 	results, pages, err := a.fofa.search(ctx, cfg.Fofa)
 	now := time.Now()
-	added, duplicate, rejected := 0, 0, 0
+	added, duplicate, rejected, deferred := 0, 0, 0, 0
 	for _, item := range results {
-		switch a.pool.addCandidate(item.Host, item.Port, item.Country, now) {
+		switch a.pool.addCandidateObserved(item.Host, item.Port, item.Country, item.LastUpdate, now) {
 		case "added":
 			added++
 		case "duplicate":
 			duplicate++
+		case "capacity_deferred":
+			deferred++
 		default:
 			rejected++
 		}
@@ -737,19 +808,21 @@ func (a *agent) runScrape(cfg agentConfig) {
 	if err != nil {
 		// Keep candidates from pages that already succeeded; a later page can
 		// fail without throwing away useful pool entries.
-		a.fofa.finish(err, len(results), added, duplicate, rejected, pages)
-		log.Printf("fofa_scrape_partial error=%q total=%d added=%d duplicate=%d rejected=%d pages=%d pool=%d",
-			err, len(results), added, duplicate, rejected, pages, a.pool.count())
+		a.fofa.finish(err, len(results), added, duplicate, rejected, deferred, pages)
+		log.Printf("fofa_scrape_partial error=%q total=%d added=%d duplicate=%d rejected=%d deferred=%d pages=%d pool=%d",
+			err, len(results), added, duplicate, rejected, deferred, pages, a.pool.count())
 		if len(results) > 0 && a.pool.summary(now).BelowTarget {
-			a.pool.forceCheckAll()
+			a.pool.forceCheckPending()
+			a.wakeHealth()
 		}
 		return
 	}
-	a.fofa.finish(nil, len(results), added, duplicate, rejected, pages)
-	log.Printf("fofa_scrape_ok total=%d added=%d duplicate=%d rejected=%d pages=%d pool=%d",
-		len(results), added, duplicate, rejected, pages, a.pool.count())
+	a.fofa.finish(nil, len(results), added, duplicate, rejected, deferred, pages)
+	log.Printf("fofa_scrape_ok total=%d added=%d duplicate=%d rejected=%d deferred=%d pages=%d pool=%d",
+		len(results), added, duplicate, rejected, deferred, pages, a.pool.count())
 	if a.pool.summary(now).BelowTarget {
-		a.pool.forceCheckAll()
+		a.pool.forceCheckPending()
+		a.wakeHealth()
 	}
 }
 
@@ -781,8 +854,10 @@ func (a *agent) stats() map[string]any {
 		"pool":                    summary,
 		"fofa":                    a.fofa.status(cfg.Fofa.Enabled, cfg.Fofa),
 		"health":                  cfg.Health,
+		"health_runtime":          a.healthSnapshot(),
 		"pool_settings":           cfg.Pool,
 		"pool_save_error":         a.pool.saveError(),
+		"connect_budget_ms":       maxDialDuration.Milliseconds(),
 		"max_connection_seconds":  maxSessionSeconds,
 		"max_connection_idle_sec": idleSessionSeconds,
 	}

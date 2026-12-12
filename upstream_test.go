@@ -197,6 +197,36 @@ func TestUpstreamTimeoutIsClassified(t *testing.T) {
 	}
 }
 
+func TestUpstreamTargetConnectTimeoutDoesNotKillProxy(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var header [2]byte
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
+			return
+		}
+		methods := make([]byte, header[1])
+		_, _ = io.ReadFull(conn, methods)
+		_, _ = conn.Write([]byte{5, 0})
+		_, _ = readSOCKS5Request(conn)
+		time.Sleep(300 * time.Millisecond)
+	}()
+	host, port := hostPort(t, listener.Addr())
+	_, err = dialUpstreamProxy(context.Background(), "tcp", host, port, "example.com:443", 50*time.Millisecond)
+	var proxyErr *proxyDialError
+	if !errors.As(err, &proxyErr) || proxyErr.Category != proxyCategoryTarget {
+		t.Fatalf("target CONNECT timeout was treated as global proxy failure: %v", err)
+	}
+}
+
 func TestSOCKS5ConnectRequestEncoding(t *testing.T) {
 	domain, err := socks5ConnectRequest("example.com:443")
 	if err != nil {

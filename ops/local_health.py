@@ -77,6 +77,8 @@ if __name__ == "__main__":
         stats = check(args.config)
         pool = stats.get("pool", {})
         print(json.dumps({"local_service": "ok", "upstream_readiness": pool.get("readiness", "unknown"),
-                          "eligible_nodes": pool.get("eligible"), "version": stats.get("version")}))
+                          "eligible_nodes": pool.get("eligible"),
+                          "selectable_nodes": pool.get("selectable", pool.get("eligible")),
+                          "version": stats.get("version")}))
     except Exception as error:
         raise SystemExit("Local health check failed: " + type(error).__name__)

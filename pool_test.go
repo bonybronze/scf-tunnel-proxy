@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -253,6 +254,131 @@ func TestPoolCorruptFileIsBackedUpNotFatal(t *testing.T) {
 	matches, _ := filepath.Glob(path + ".corrupt-*")
 	if len(matches) != 1 {
 		t.Fatalf("corrupt backup not created: %v", matches)
+	}
+}
+
+func TestPoolNeverVerifiedFailureNeverBecomesEligible(t *testing.T) {
+	pool := newTestPool(t, poolSettings{MaxPerProxy: 1})
+	now := time.Now()
+	if got := pool.addCandidate("1.1.1.1", 1080, "CN", now); got != "added" {
+		t.Fatal(got)
+	}
+	id := "1.1.1.1:1080"
+	pool.recordFailure(id, proxyCategoryTLS, "certificate failed", now, time.Minute, 5*time.Minute, 3)
+	later := now.Add(2 * time.Minute)
+	view := pool.snapshot(later)[0]
+	if view.Status != proxyUnknown || view.Selectable {
+		t.Fatalf("never-verified view = %+v", view)
+	}
+	if selected := pool.selectProxy(nil, later); selected != nil {
+		t.Fatalf("never-verified proxy became selectable: %+v", selected)
+	}
+	summary := pool.summary(later)
+	if summary.Eligible != 0 || summary.Selectable != 0 {
+		t.Fatalf("never-verified summary = %+v", summary)
+	}
+}
+
+func TestClientSuccessDoesNotOverwriteProbeEvidence(t *testing.T) {
+	pool := newTestPool(t, poolSettings{})
+	now := time.Now()
+	pool.addCandidate("1.1.1.1", 1080, "CN", now)
+	pool.recordClientSuccess("1.1.1.1:1080", 40*time.Millisecond, now)
+	if summary := pool.summary(now); summary.Eligible != 0 || summary.Selectable != 0 {
+		t.Fatalf("client CONNECT admitted an unverified node: %+v", summary)
+	}
+
+	id := addVerifiedProxy(t, pool, "8.8.8.8", 1080)
+	pool.recordFailure(id, proxyCategoryTLS, "TLS failed", now, time.Minute, 5*time.Minute, 3)
+	before := pool.snapshot(now)[0]
+	if before.ID != id {
+		for _, item := range pool.snapshot(now) {
+			if item.ID == id {
+				before = item
+			}
+		}
+	}
+	pool.recordClientSuccess(id, 35*time.Millisecond, now.Add(time.Second))
+	var after proxyView
+	for _, item := range pool.snapshot(now.Add(time.Second)) {
+		if item.ID == id {
+			after = item
+		}
+	}
+	if after.Status != proxyDegraded || !after.LastChecked.Equal(before.LastChecked) || !after.NextCheck.Equal(before.NextCheck) || after.LastError == "" {
+		t.Fatalf("client success overwrote probe state: before=%+v after=%+v", before, after)
+	}
+	if after.ClientSuccesses != 1 || after.ClientLatencyMS == 0 || after.LastClientSuccess.IsZero() {
+		t.Fatalf("client evidence was not recorded separately: %+v", after)
+	}
+}
+
+func TestPoolCapacityProtectsVerifiedInventory(t *testing.T) {
+	pool := newTestPool(t, poolSettings{MaxSize: 1})
+	now := time.Now()
+	id := addVerifiedProxy(t, pool, "1.1.1.1", 1080)
+	if got := pool.addCandidate("8.8.8.8", 1080, "CN", now); got != "capacity_deferred" {
+		t.Fatalf("healthy pool admission = %s", got)
+	}
+	if _, ok := pool.proxies[id]; !ok || pool.count() != 1 {
+		t.Fatal("fresh healthy proxy was displaced by an unknown candidate")
+	}
+
+	pool = newTestPool(t, poolSettings{MaxSize: 2})
+	healthy := addVerifiedProxy(t, pool, "1.1.1.1", 1080)
+	pool.addCandidate("8.8.8.8", 1080, "CN", now)
+	if got := pool.addCandidate("9.9.9.9", 1080, "CN", now); got != "added" {
+		t.Fatal(got)
+	}
+	if _, ok := pool.proxies[healthy]; !ok {
+		t.Fatal("unknown candidate displaced verified inventory instead of the old unknown row")
+	}
+	if _, ok := pool.proxies["8.8.8.8:1080"]; ok {
+		t.Fatal("old unknown row was not replaced")
+	}
+}
+
+func TestPoolSummarySeparatesSaturationFromCooldown(t *testing.T) {
+	pool := newTestPool(t, poolSettings{MaxPerProxy: 1, MinHealthy: 1})
+	id := addVerifiedProxy(t, pool, "1.1.1.1", 1080)
+	now := time.Now()
+	selected := pool.selectProxy(nil, now)
+	if selected == nil {
+		t.Fatal("expected selection")
+	}
+	summary := pool.summary(now)
+	if summary.Eligible != 1 || summary.Selectable != 0 || summary.Saturated != 1 || summary.Readiness != "degraded" {
+		t.Fatalf("saturated summary = %+v", summary)
+	}
+	if reason := pool.noEligibleReason(); !strings.Contains(reason, "并发已满") || strings.Contains(reason, "失败冷却") {
+		t.Fatalf("saturation reason = %q", reason)
+	}
+	pool.release(id)
+	if summary = pool.summary(now); summary.Selectable != 1 || summary.AvailableSlots != 1 || summary.Readiness != "ready" {
+		t.Fatalf("released summary = %+v", summary)
+	}
+}
+
+func TestPoolDueProtectsVerifiedBeforeExploringRecentCandidates(t *testing.T) {
+	pool := newTestPool(t, poolSettings{})
+	now := time.Now()
+	verified := addVerifiedProxy(t, pool, "1.1.1.1", 1080)
+	pool.mu.Lock()
+	pool.proxies[verified].NextCheck = now
+	pool.mu.Unlock()
+	pool.addCandidateObserved("8.8.8.8", 1080, "CN", now.Add(-24*time.Hour), now)
+	pool.addCandidateObserved("9.9.9.9", 1080, "CN", now.Add(-time.Hour), now)
+	due := pool.due(now, 1)
+	if len(due) != 1 || due[0].ID != verified {
+		t.Fatalf("verified node was starved by unknown backlog: %+v", due)
+	}
+	pool.finishCheck(verified)
+	pool.mu.Lock()
+	pool.proxies[verified].NextCheck = now.Add(time.Hour)
+	pool.mu.Unlock()
+	due = pool.due(now, 1)
+	if len(due) != 1 || due[0].ID != "9.9.9.9:1080" {
+		t.Fatalf("newer FOFA candidate was not prioritized: %+v", due)
 	}
 }
 

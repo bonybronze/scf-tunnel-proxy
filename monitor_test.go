@@ -234,8 +234,11 @@ func TestScrapeAndCheckEndpointsRespectCSRF(t *testing.T) {
 	if w := post("/api/actions/check", a.csrf); w.Code != 200 {
 		t.Fatalf("check = %d %s", w.Code, w.Body.String())
 	}
-	if w := post("/api/actions/scrape", a.csrf); w.Code != 400 || !strings.Contains(w.Body.String(), "未启用") {
-		t.Fatalf("disabled FOFA scrape = %d %s", w.Code, w.Body.String())
+	if err := a.triggerScrape(false); err == nil || !strings.Contains(err.Error(), "未启用") {
+		t.Fatalf("automatic scrape while disabled = %v", err)
+	}
+	if w := post("/api/actions/scrape", a.csrf); w.Code != 400 || !strings.Contains(w.Body.String(), "请先保存") {
+		t.Fatalf("manual scrape without credentials = %d %s", w.Code, w.Body.String())
 	}
 }
 

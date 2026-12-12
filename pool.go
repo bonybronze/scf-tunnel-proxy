@@ -30,6 +30,7 @@ type upstreamProxy struct {
 	Port                int       `json:"port"`
 	Country             string    `json:"country,omitempty"`
 	Source              string    `json:"source"`
+	SourceUpdatedAt     time.Time `json:"source_updated_at,omitempty"`
 	Status              string    `json:"status"`
 	Disabled            bool      `json:"disabled,omitempty"`
 	AddedAt             time.Time `json:"added_at"`
@@ -45,6 +46,11 @@ type upstreamProxy struct {
 	LastErrorCategory   string    `json:"last_error_category,omitempty"`
 	NextCheck           time.Time `json:"next_check,omitempty"`
 	BlockedUntil        time.Time `json:"blocked_until,omitempty"`
+	ClientSuccesses     uint64    `json:"client_successes"`
+	ClientFailures      uint64    `json:"client_failures"`
+	ClientLatencyMS     int64     `json:"client_latency_ms,omitempty"`
+	LastClientSuccess   time.Time `json:"last_client_success,omitempty"`
+	LastClientFailure   time.Time `json:"last_client_failure,omitempty"`
 
 	active   int
 	checking bool
@@ -53,48 +59,68 @@ type upstreamProxy struct {
 func (p *upstreamProxy) id() string { return net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) }
 
 type proxyView struct {
-	ID                  string    `json:"id"`
-	Host                string    `json:"host"`
-	Port                int       `json:"port"`
-	Country             string    `json:"country,omitempty"`
-	Source              string    `json:"source"`
-	Status              string    `json:"status"`
-	Disabled            bool      `json:"disabled"`
-	Successes           uint64    `json:"successes"`
-	Failures            uint64    `json:"failures"`
-	ConsecutiveFailures int       `json:"consecutive_failures"`
-	LatencyMS           int64     `json:"latency_ms,omitempty"`
-	Active              int       `json:"active"`
-	LastError           string    `json:"last_error,omitempty"`
-	LastErrorCategory   string    `json:"last_error_category,omitempty"`
-	AddedAt             time.Time `json:"added_at"`
-	LastSeenAt          time.Time `json:"last_seen_at"`
-	LastChecked         time.Time `json:"last_checked,omitempty"`
-	LastSuccess         time.Time `json:"last_success,omitempty"`
-	LastFailure         time.Time `json:"last_failure,omitempty"`
-	NextCheck           time.Time `json:"next_check,omitempty"`
-	BlockedUntil        time.Time `json:"blocked_until,omitempty"`
+	ID                   string    `json:"id"`
+	Host                 string    `json:"host"`
+	Port                 int       `json:"port"`
+	Country              string    `json:"country,omitempty"`
+	Source               string    `json:"source"`
+	SourceUpdatedAt      time.Time `json:"source_updated_at,omitempty"`
+	Status               string    `json:"status"`
+	Disabled             bool      `json:"disabled"`
+	Checking             bool      `json:"checking"`
+	Selectable           bool      `json:"selectable"`
+	SelectionBlockReason string    `json:"selection_block_reason,omitempty"`
+	Successes            uint64    `json:"successes"`
+	Failures             uint64    `json:"failures"`
+	ConsecutiveFailures  int       `json:"consecutive_failures"`
+	LatencyMS            int64     `json:"latency_ms,omitempty"`
+	Active               int       `json:"active"`
+	LastError            string    `json:"last_error,omitempty"`
+	LastErrorCategory    string    `json:"last_error_category,omitempty"`
+	AddedAt              time.Time `json:"added_at"`
+	LastSeenAt           time.Time `json:"last_seen_at"`
+	LastChecked          time.Time `json:"last_checked,omitempty"`
+	LastSuccess          time.Time `json:"last_success,omitempty"`
+	LastFailure          time.Time `json:"last_failure,omitempty"`
+	NextCheck            time.Time `json:"next_check,omitempty"`
+	BlockedUntil         time.Time `json:"blocked_until,omitempty"`
+	ClientSuccesses      uint64    `json:"client_successes"`
+	ClientFailures       uint64    `json:"client_failures"`
+	ClientLatencyMS      int64     `json:"client_latency_ms,omitempty"`
+	LastClientSuccess    time.Time `json:"last_client_success,omitempty"`
+	LastClientFailure    time.Time `json:"last_client_failure,omitempty"`
 }
 
 type poolSummary struct {
-	Total       int        `json:"total"`
-	Healthy     int        `json:"healthy"`
-	Degraded    int        `json:"degraded"`
-	Unhealthy   int        `json:"unhealthy"`
-	Unknown     int        `json:"unknown"`
-	Disabled    int        `json:"disabled"`
-	Eligible    int        `json:"eligible"`
-	MinHealthy  int        `json:"min_healthy"`
-	BelowTarget bool       `json:"below_target"`
-	Readiness   string     `json:"readiness"`
-	LastChecked *time.Time `json:"last_checked,omitempty"`
+	Total          int        `json:"total"`
+	Healthy        int        `json:"healthy"`
+	Degraded       int        `json:"degraded"`
+	Unhealthy      int        `json:"unhealthy"`
+	Unknown        int        `json:"unknown"`
+	Disabled       int        `json:"disabled"`
+	Eligible       int        `json:"eligible"`
+	Selectable     int        `json:"selectable"`
+	Cooling        int        `json:"cooling"`
+	Stale          int        `json:"stale"`
+	Saturated      int        `json:"saturated"`
+	Checking       int        `json:"checking"`
+	AvailableSlots int        `json:"available_slots"`
+	LatencyP50MS   int64      `json:"latency_p50_ms"`
+	LatencyP90MS   int64      `json:"latency_p90_ms"`
+	SourceNetworks int        `json:"source_networks"`
+	MinHealthy     int        `json:"min_healthy"`
+	BelowTarget    bool       `json:"below_target"`
+	Readiness      string     `json:"readiness"`
+	LastChecked    *time.Time `json:"last_checked,omitempty"`
 }
 
 type selectedProxy struct {
-	ID      string
-	Host    string
-	Port    int
-	Country string
+	ID              string
+	Host            string
+	Port            int
+	Country         string
+	LatencyMS       int64
+	ClientLatencyMS int64
 }
 
 type poolFile struct {
@@ -216,6 +242,10 @@ func (p *proxyPool) configure(settings poolSettings, staleAfter time.Duration) {
 }
 
 func (p *proxyPool) addCandidate(host string, port int, country string, now time.Time) string {
+	return p.addCandidateObserved(host, port, country, time.Time{}, now)
+}
+
+func (p *proxyPool) addCandidateObserved(host string, port int, country string, sourceUpdated time.Time, now time.Time) string {
 	host, err := normalizeProxyHost(host)
 	if err != nil || port < 1 || port > 65535 {
 		return "rejected"
@@ -232,15 +262,18 @@ func (p *proxyPool) addCandidate(host string, port int, country string, now time
 		if existing.Country == "" {
 			existing.Country = country
 		}
+		if sourceUpdated.After(existing.SourceUpdatedAt) {
+			existing.SourceUpdatedAt = sourceUpdated
+		}
 		p.dirty = true
 		return "duplicate"
 	}
 	if len(p.proxies) >= p.maxSize && !p.evictOneLocked(now) {
-		return "rejected"
+		return "capacity_deferred"
 	}
 	item := &upstreamProxy{
-		Host: host, Port: port, Country: country, Source: "fofa", Status: proxyUnknown,
-		AddedAt: now, LastSeenAt: now, NextCheck: now,
+		Host: host, Port: port, Country: country, Source: "fofa", SourceUpdatedAt: sourceUpdated,
+		Status: proxyUnknown, AddedAt: now, LastSeenAt: now, NextCheck: now,
 	}
 	p.proxies[id] = item
 	p.order = append(p.order, id)
@@ -259,8 +292,10 @@ func (p *proxyPool) trimLocked(now time.Time) {
 	}
 }
 
-// evictOneLocked removes the least useful non-disabled entry. Manual entries do
-// not exist in this deployment, so every entry is FOFA-sourced.
+// evictOneLocked removes only entries whose replacement cannot reduce the
+// verified inventory. Fresh healthy/degraded nodes are never displaced by an
+// unverified FOFA candidate. Known failures and old never-verified rows leave
+// first; FOFA recency breaks ties within the unknown exploration backlog.
 func (p *proxyPool) evictOneLocked(now time.Time) bool {
 	worst := ""
 	var worstScore float64
@@ -270,20 +305,33 @@ func (p *proxyPool) evictOneLocked(now time.Time) bool {
 		}
 		score := 0.0
 		switch item.Status {
+		case proxyUnhealthy:
+			score = 5 + math.Min(float64(item.ConsecutiveFailures), 100)/100
 		case proxyUnknown:
 			score = 3
-		case proxyUnhealthy:
-			score = 2
 		case proxyDegraded:
-			score = 1
+			if !item.LastSuccess.IsZero() && !item.LastChecked.IsZero() && now.Sub(item.LastChecked) <= p.staleAfter {
+				continue
+			}
+			score = 2
 		case proxyHealthy:
-			score = 0
+			if !item.LastSuccess.IsZero() && !item.LastChecked.IsZero() && now.Sub(item.LastChecked) <= p.staleAfter {
+				continue
+			}
+			score = 1
+		default:
+			score = 4
 		}
 		age := now.Sub(item.LastSuccess)
 		if item.LastSuccess.IsZero() {
 			age = now.Sub(item.AddedAt)
+			if !item.SourceUpdatedAt.IsZero() {
+				// Older FOFA observations are less useful when choosing which
+				// unexplored candidate to replace, but are never health evidence.
+				score += math.Min(now.Sub(item.SourceUpdatedAt).Hours()/24, 365) / 10
+			}
 		}
-		score += math.Min(age.Hours()/24, 30) / 100
+		score += math.Min(age.Hours()/24, 365) / 100
 		if worst == "" || score > worstScore {
 			worst, worstScore = id, score
 		}
@@ -371,6 +419,24 @@ func (p *proxyPool) forceCheckAll() int {
 	return n
 }
 
+func (p *proxyPool) forceCheckPending() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	n := 0
+	for _, item := range p.proxies {
+		if item.Disabled || item.Status != proxyUnknown {
+			continue
+		}
+		item.NextCheck = now
+		n++
+	}
+	if n > 0 {
+		p.dirty = true
+	}
+	return n
+}
+
 type dueProxy struct {
 	ID   string
 	Host string
@@ -381,9 +447,10 @@ func (p *proxyPool) due(now time.Time, limit int) []dueProxy {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	type candidate struct {
-		id    string
-		score int
-		next  time.Time
+		id            string
+		score         int
+		next          time.Time
+		sourceUpdated time.Time
 	}
 	var candidates []candidate
 	for id, item := range p.proxies {
@@ -392,22 +459,27 @@ func (p *proxyPool) due(now time.Time, limit int) []dueProxy {
 		}
 		score := 0
 		switch item.Status {
-		case proxyUnknown:
+		case proxyHealthy, proxyDegraded:
+			// Protect proven inventory before spending capacity on exploration.
 			score = 0
-		case proxyUnhealthy:
+		case proxyUnknown:
 			score = 1
-		case proxyDegraded:
-			score = 2
 		default:
-			score = 3
+			score = 2
 		}
-		candidates = append(candidates, candidate{id: id, score: score, next: item.NextCheck})
+		candidates = append(candidates, candidate{id: id, score: score, next: item.NextCheck, sourceUpdated: item.SourceUpdatedAt})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].score != candidates[j].score {
 			return candidates[i].score < candidates[j].score
 		}
-		return candidates[i].next.Before(candidates[j].next)
+		if candidates[i].score == 1 && !candidates[i].sourceUpdated.Equal(candidates[j].sourceUpdated) {
+			return candidates[i].sourceUpdated.After(candidates[j].sourceUpdated)
+		}
+		if !candidates[i].next.Equal(candidates[j].next) {
+			return candidates[i].next.Before(candidates[j].next)
+		}
+		return candidates[i].id < candidates[j].id
 	})
 	if len(candidates) > limit {
 		candidates = candidates[:limit]
@@ -452,6 +524,10 @@ func (p *proxyPool) recordCheckSuccess(id string, latency time.Duration, next, n
 }
 
 func (p *proxyPool) recordFailure(id, category, message string, now time.Time, cooldown, maxBackoff time.Duration, threshold int) string {
+	return p.recordFailureEvidence(id, category, message, now, cooldown, maxBackoff, threshold, true)
+}
+
+func (p *proxyPool) recordFailureEvidence(id, category, message string, now time.Time, cooldown, maxBackoff time.Duration, threshold int, probe bool) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	item := p.proxies[id]
@@ -461,9 +537,14 @@ func (p *proxyPool) recordFailure(id, category, message string, now time.Time, c
 	old := item.Status
 	item.Failures++
 	item.ConsecutiveFailures++
-	if item.ConsecutiveFailures >= threshold {
+	switch {
+	case item.LastSuccess.IsZero() && item.ConsecutiveFailures < threshold:
+		// A failed first probe is not evidence that an untested proxy can be
+		// used later. Only a full successful probe admits a node to selection.
+		item.Status = proxyUnknown
+	case item.ConsecutiveFailures >= threshold:
 		item.Status = proxyUnhealthy
-	} else {
+	default:
 		item.Status = proxyDegraded
 	}
 	delay := cooldown
@@ -473,7 +554,9 @@ func (p *proxyPool) recordFailure(id, category, message string, now time.Time, c
 	if delay > maxBackoff {
 		delay = maxBackoff
 	}
-	item.LastChecked = now
+	if probe {
+		item.LastChecked = now
+	}
 	item.LastFailure = now
 	item.LastError = truncateError(message)
 	item.LastErrorCategory = category
@@ -483,8 +566,40 @@ func (p *proxyPool) recordFailure(id, category, message string, now time.Time, c
 	return old
 }
 
-func (p *proxyPool) recordClientSuccess(id string, latency time.Duration, next, now time.Time) {
-	p.recordCheckSuccess(id, latency, next, now)
+func (p *proxyPool) recordClientProxyFailure(id, category, message string, now time.Time, cooldown, maxBackoff time.Duration, threshold int) string {
+	p.mu.Lock()
+	if item := p.proxies[id]; item != nil {
+		item.ClientFailures++
+		item.LastClientFailure = now
+	}
+	p.mu.Unlock()
+	return p.recordFailureEvidence(id, category, message, now, cooldown, maxBackoff, threshold, false)
+}
+
+func (p *proxyPool) recordClientTargetFailure(id string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if item := p.proxies[id]; item != nil {
+		item.ClientFailures++
+		item.LastClientFailure = now
+		p.dirty = true
+	}
+}
+
+// recordClientSuccess records CONNECT-only evidence for ranking. It deliberately
+// does not refresh full-probe health, clear probe failures, or postpone the next
+// certificate-validating TLS check.
+func (p *proxyPool) recordClientSuccess(id string, latency time.Duration, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	item := p.proxies[id]
+	if item == nil {
+		return
+	}
+	item.ClientSuccesses++
+	item.LastClientSuccess = now
+	item.ClientLatencyMS = ewmaLatency(item.ClientLatencyMS, latency)
+	p.dirty = true
 }
 
 func (p *proxyPool) deferChecks(ids []string, delay time.Duration) {
@@ -527,7 +642,7 @@ func (p *proxyPool) release(id string) {
 }
 
 func (p *proxyPool) eligible(item *upstreamProxy, now time.Time) bool {
-	if item.Disabled || (item.Status != proxyHealthy && item.Status != proxyDegraded) {
+	if item.Disabled || item.LastSuccess.IsZero() || (item.Status != proxyHealthy && item.Status != proxyDegraded) {
 		return false
 	}
 	if now.Before(item.BlockedUntil) {
@@ -537,6 +652,36 @@ func (p *proxyPool) eligible(item *upstreamProxy, now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+func proxySelectionWeight(item *upstreamProxy, now time.Time) float64 {
+	probeRate := (float64(item.Successes) + 1) / (float64(item.Successes+item.Failures) + 2)
+	latency := float64(item.ClientLatencyMS)
+	if latency < 1 {
+		latency = float64(item.LatencyMS)
+	}
+	if latency < 1 {
+		latency = 1000
+	}
+	clientFactor := 1.0
+	if item.ClientSuccesses+item.ClientFailures > 0 {
+		clientRate := (float64(item.ClientSuccesses) + 1) / (float64(item.ClientSuccesses+item.ClientFailures) + 2)
+		clientFactor = 0.5 + clientRate
+	}
+	weight := probeRate * probeRate * clientFactor / (0.2 + latency/500)
+	if item.Status == proxyDegraded {
+		weight *= 0.35
+	}
+	if item.active > 0 {
+		weight /= 1 + float64(item.active)
+	}
+	if !item.LastClientSuccess.IsZero() && now.Sub(item.LastClientSuccess) < 10*time.Minute {
+		weight *= 1.15
+	}
+	if weight < 0.001 {
+		return 0.001
+	}
+	return weight
 }
 
 func (p *proxyPool) selectProxy(exclude map[string]bool, now time.Time) *selectedProxy {
@@ -568,18 +713,7 @@ func (p *proxyPool) selectProxy(exclude map[string]bool, now time.Time) *selecte
 		total := 0.0
 		weights := make([]float64, len(candidates))
 		for i, item := range candidates {
-			successRate := (float64(item.Successes) + 1) / (float64(item.Successes+item.Failures) + 2)
-			latency := float64(item.LatencyMS)
-			if latency < 1 {
-				latency = 1000
-			}
-			weight := successRate * successRate / (1 + latency/1000)
-			if item.Status == proxyDegraded {
-				weight *= 0.5
-			}
-			if weight < 0.001 {
-				weight = 0.001
-			}
+			weight := proxySelectionWeight(item, now)
 			weights[i] = weight
 			total += weight
 		}
@@ -599,7 +733,7 @@ func (p *proxyPool) selectProxy(exclude map[string]bool, now time.Time) *selecte
 		return nil
 	}
 	chosen.active++
-	return &selectedProxy{ID: chosen.id(), Host: chosen.Host, Port: chosen.Port, Country: chosen.Country}
+	return &selectedProxy{ID: chosen.id(), Host: chosen.Host, Port: chosen.Port, Country: chosen.Country, LatencyMS: chosen.LatencyMS, ClientLatencyMS: chosen.ClientLatencyMS}
 }
 
 func (p *proxyPool) recordSuccess(id string, latency time.Duration, next, now time.Time) string {
@@ -610,21 +744,21 @@ func (p *proxyPool) noEligibleReason() string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := p.now()
-	disabled, unhealthy, stale, busy, unknown := 0, 0, 0, 0, 0
+	disabled, unhealthy, stale, cooling, saturated, unknown := 0, 0, 0, 0, 0, 0
 	for _, item := range p.proxies {
 		switch {
 		case item.Disabled:
 			disabled++
-		case item.Status == proxyUnhealthy:
-			unhealthy++
-		case item.Status != proxyHealthy && item.Status != proxyDegraded:
+		case item.LastSuccess.IsZero():
 			unknown++
+		case item.Status != proxyHealthy && item.Status != proxyDegraded:
+			unhealthy++
 		case item.LastChecked.IsZero() || now.Sub(item.LastChecked) > p.staleAfter:
 			stale++
 		case now.Before(item.BlockedUntil):
-			busy++
+			cooling++
 		case item.active >= p.maxPerProxy:
-			busy++
+			saturated++
 		}
 	}
 	total := len(p.proxies)
@@ -635,7 +769,7 @@ func (p *proxyPool) noEligibleReason() string {
 	for _, part := range []struct {
 		count int
 		text  string
-	}{{disabled, "已停用"}, {unknown, "尚未验证"}, {unhealthy, "故障"}, {stale, "健康状态过期"}, {busy, "并发已满"}} {
+	}{{disabled, "已停用"}, {unknown, "尚未通过完整验证"}, {unhealthy, "故障"}, {stale, "健康状态过期"}, {cooling, "失败冷却中"}, {saturated, "并发已满"}} {
 		if part.count > 0 {
 			reasons = append(reasons, fmt.Sprintf("%s %d", part.text, part.count))
 		}
@@ -646,12 +780,28 @@ func (p *proxyPool) noEligibleReason() string {
 	return strings.Join(reasons, "；")
 }
 
+func percentileLatency(values []int64, percentile float64) int64 {
+	if len(values) == 0 {
+		return 0
+	}
+	index := int(float64(len(values)-1) * percentile)
+	return values[index]
+}
+
 func (p *proxyPool) summary(now time.Time) poolSummary {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	out := poolSummary{Total: len(p.proxies), MinHealthy: p.minHealthy}
 	var last time.Time
+	var latencies []int64
+	networks := make(map[string]struct{})
 	for _, item := range p.proxies {
+		if item.checking {
+			out.Checking++
+		}
+		if now.Before(item.BlockedUntil) {
+			out.Cooling++
+		}
 		if item.Disabled {
 			out.Disabled++
 			continue
@@ -666,8 +816,28 @@ func (p *proxyPool) summary(now time.Time) poolSummary {
 		default:
 			out.Unknown++
 		}
+		if !item.LastSuccess.IsZero() && (item.Status == proxyHealthy || item.Status == proxyDegraded) &&
+			(item.LastChecked.IsZero() || now.Sub(item.LastChecked) > p.staleAfter) {
+			out.Stale++
+		}
 		if p.eligible(item, now) {
 			out.Eligible++
+			if item.LatencyMS > 0 {
+				latencies = append(latencies, item.LatencyMS)
+			}
+			if addr, err := netip.ParseAddr(item.Host); err == nil {
+				bits := 24
+				if addr.Unmap().Is6() {
+					bits = 48
+				}
+				networks[netip.PrefixFrom(addr.Unmap(), bits).Masked().String()] = struct{}{}
+			}
+			if item.active >= p.maxPerProxy {
+				out.Saturated++
+			} else {
+				out.Selectable++
+				out.AvailableSlots += p.maxPerProxy - item.active
+			}
 		}
 		if item.LastChecked.After(last) {
 			last = item.LastChecked
@@ -676,9 +846,13 @@ func (p *proxyPool) summary(now time.Time) poolSummary {
 	if !last.IsZero() {
 		out.LastChecked = &last
 	}
-	out.BelowTarget = out.Eligible < p.minHealthy
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	out.LatencyP50MS = percentileLatency(latencies, 0.50)
+	out.LatencyP90MS = percentileLatency(latencies, 0.90)
+	out.SourceNetworks = len(networks)
+	out.BelowTarget = out.Selectable < p.minHealthy
 	switch {
-	case out.Eligible >= p.minHealthy:
+	case out.Selectable >= p.minHealthy:
 		out.Readiness = "ready"
 	case out.Healthy > 0 || out.Degraded > 0:
 		out.Readiness = "degraded"
@@ -688,20 +862,43 @@ func (p *proxyPool) summary(now time.Time) poolSummary {
 	return out
 }
 
+func (p *proxyPool) selectionBlockReason(item *upstreamProxy, now time.Time) string {
+	switch {
+	case item.Disabled:
+		return "已手动停用"
+	case item.LastSuccess.IsZero():
+		return "尚未通过完整 TLS 验证"
+	case item.Status != proxyHealthy && item.Status != proxyDegraded:
+		return "连续失败，等待恢复探测"
+	case now.Before(item.BlockedUntil):
+		return "失败冷却中"
+	case item.LastChecked.IsZero() || now.Sub(item.LastChecked) > p.staleAfter:
+		return "完整验证已过期，等待重新探测"
+	case item.active >= p.maxPerProxy:
+		return "单节点并发已满"
+	default:
+		return ""
+	}
+}
+
 func (p *proxyPool) snapshot(now time.Time) []proxyView {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	out := make([]proxyView, 0, len(p.proxies))
 	for _, item := range p.proxies {
+		selectable := p.eligible(item, now) && item.active < p.maxPerProxy
 		out = append(out, proxyView{
 			ID: item.id(), Host: item.Host, Port: item.Port, Country: item.Country,
-			Source: item.Source, Status: item.Status, Disabled: item.Disabled,
+			Source: item.Source, SourceUpdatedAt: item.SourceUpdatedAt, Status: item.Status, Disabled: item.Disabled,
+			Checking: item.checking, Selectable: selectable, SelectionBlockReason: p.selectionBlockReason(item, now),
 			Successes: item.Successes, Failures: item.Failures,
 			ConsecutiveFailures: item.ConsecutiveFailures, LatencyMS: item.LatencyMS,
 			Active: item.active, LastError: item.LastError, LastErrorCategory: item.LastErrorCategory,
 			AddedAt: item.AddedAt, LastSeenAt: item.LastSeenAt, LastChecked: item.LastChecked,
 			LastSuccess: item.LastSuccess, LastFailure: item.LastFailure, NextCheck: item.NextCheck,
-			BlockedUntil: item.BlockedUntil,
+			BlockedUntil: item.BlockedUntil, ClientSuccesses: item.ClientSuccesses,
+			ClientFailures: item.ClientFailures, ClientLatencyMS: item.ClientLatencyMS,
+			LastClientSuccess: item.LastClientSuccess, LastClientFailure: item.LastClientFailure,
 		})
 	}
 	priority := func(status string) int {

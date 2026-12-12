@@ -49,7 +49,7 @@ ssh -L 18081:127.0.0.1:8081 your-user@your-server
 
 ## 界面与接口
 
-页面每 2 秒轮询 `/api/stats`、`/api/connections` 和 `/api/pool`。可搜索来源/目标/错误、按状态筛选、暂停刷新。接口中断时红色提示明确标记数据是旧快照。
+页面每 2 秒轮询 `/api/stats` 和 `/api/connections`；只有打开代理池页时才轮询当前 `/api/pool` 分页，避免在概览页反复复制和排序整个池。可搜索来源/目标/上游/错误、按状态筛选、暂停刷新。接口中断时红色提示明确标记数据是旧快照；代理页请求失败不会阻断其他运行指标。
 
 “错误 / 响应”列显示脱敏后的原始错误。已建立连接显示“TCP 连接成功”；它不代表 TLS 或网站业务成功。没有错误时按实际状态显示“已结束 · 未建立目标连接”，不会显示为成功。
 
@@ -61,14 +61,14 @@ ssh -L 18081:127.0.0.1:8081 your-user@your-server
 | `source` / `target` | 客户端来源与目标 `host:port` |
 | `protocol` / `region` | 固定为 SOCKS5；`region` 是实际选中的上游 ID |
 | `state` | 上述状态 |
-| `started` / `connected` / `ended` | 服务器时间 |
+| `started` / `connected` / `ended` | 服务器时间；`connect_ms` 是入口到上游 CONNECT 成功的首连耗时 |
 | `uploaded` / `downloaded` | 客户端→目标、目标→客户端的字节数 |
-| `error` / `attempts` | 最终错误与逐次上游尝试 |
+| `error` / `attempts` | 最终错误与逐次上游尝试；每次尝试包含结果和 `duration_ms` |
 | `error_category` / `diagnosis` | 分类与辅助诊断 |
 
 内存保留最近 1000 条结束记录和所有活跃记录。最多保留 256 条未结束记录；超过时拒绝新增并递增 `omitted`，页面会提示。表格最多展示筛选后的前 200 条。
 
-`/api/pool` 返回池摘要、代理列表和 FOFA 状态。代理列表可查看状态、延迟、成功/失败次数、最近成功、退避时间和最后错误；可停用、启用、立即检查或删除。
+`/api/pool` 返回池摘要、当前分页和 FOFA 状态。摘要区分健康证据 `eligible`、包含单节点并发空位的实际可选 `selectable`、冷却、过期、检查中、并发满和剩余槽位，并提供探测延迟 P50/P90 与来源网段数。代理行展示 FOFA 更新时间、完整探测和客户端 CONNECT 的独立证据，可停用、启用、立即检查或删除。`/api/stats` 的 `health_runtime` 另显示后台周期、检查中数量、最近一批结果和本地金丝雀延后原因。
 
 ## 池与 FOFA 状态
 
