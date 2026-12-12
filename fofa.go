@@ -72,6 +72,7 @@ type fofaClient struct {
 	lastPages     int
 	windowQuery   string
 	nextPage      int
+	windowAdvance func(string, int)
 	httpClient    *http.Client
 }
 
@@ -89,6 +90,16 @@ func newFofaClient() *fofaClient {
 		// redirect could forward it to a different host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
+}
+
+func (f *fofaClient) restoreCursor(query string, next int) {
+	if query == "" || next < 1 {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windowQuery = query
+	f.nextPage = next
 }
 
 func (f *fofaClient) begin() bool {
@@ -169,14 +180,20 @@ func (f *fofaClient) advanceWindow(query string, next int, exhausted bool, compl
 		return
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.windowQuery != query {
+		f.mu.Unlock()
 		return
 	}
 	if exhausted || next < 1 {
 		f.nextPage = 1
 	} else {
 		f.nextPage = next
+	}
+	callback := f.windowAdvance
+	nextPage := f.nextPage
+	f.mu.Unlock()
+	if callback != nil {
+		callback(query, nextPage)
 	}
 }
 

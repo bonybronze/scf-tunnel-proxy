@@ -74,6 +74,9 @@ func newAgent(c agentConfig) (*agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	fofa := newFofaClient()
+	fofa.restoreCursor(pool.fofaCursor())
+	fofa.windowAdvance = pool.setFofaCursor
 	limit := c.MaxConnections
 	if limit == 0 {
 		limit = 64
@@ -89,7 +92,7 @@ func newAgent(c agentConfig) (*agent, error) {
 		connections:     newConnectionLog(c),
 		targets:         newTargetPolicy(),
 		pool:            pool,
-		fofa:            newFofaClient(),
+		fofa:            fofa,
 		live:            make(map[net.Conn]struct{}),
 		slots:           make(chan struct{}, limit),
 		stopCtx:         stopCtx,

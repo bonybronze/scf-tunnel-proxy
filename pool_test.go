@@ -81,6 +81,7 @@ func TestPoolPersistsAtomicFileAndReloadsHealth(t *testing.T) {
 	pool.addCandidate("1.1.1.1", 1080, "CN", now)
 	id := net.JoinHostPort("1.1.1.1", "1080")
 	pool.recordSuccess(id, 90*time.Millisecond, now.Add(time.Minute), now)
+	pool.setFofaCursor(`protocol="socks5"`, 7)
 	if err := pool.save(); err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +103,9 @@ func TestPoolPersistsAtomicFileAndReloadsHealth(t *testing.T) {
 	view := reloaded.snapshot(time.Now())[0]
 	if view.Status != proxyHealthy || view.LatencyMS != 90 {
 		t.Fatalf("reloaded proxy = %+v", view)
+	}
+	if query, next := reloaded.fofaCursor(); query != `protocol="socks5"` || next != 7 {
+		t.Fatalf("FOFA cursor was not preserved: query=%q next=%d", query, next)
 	}
 }
 

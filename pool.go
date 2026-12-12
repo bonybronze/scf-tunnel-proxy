@@ -124,9 +124,11 @@ type selectedProxy struct {
 }
 
 type poolFile struct {
-	Version   int             `json:"version"`
-	UpdatedAt time.Time       `json:"updated_at"`
-	Proxies   []upstreamProxy `json:"proxies"`
+	Version      int             `json:"version"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+	FofaQuery    string          `json:"fofa_query,omitempty"`
+	FofaNextPage int             `json:"fofa_next_page,omitempty"`
+	Proxies      []upstreamProxy `json:"proxies"`
 }
 
 type proxyPool struct {
@@ -145,6 +147,8 @@ type proxyPool struct {
 	rng         *rand.Rand
 	dirty       bool
 	lastSaveErr string
+	fofaQuery   string
+	fofaNext    int
 }
 
 func openProxyPool(path string, settings poolSettings, staleAfter time.Duration) (*proxyPool, error) {
@@ -176,6 +180,8 @@ func openProxyPool(path string, settings poolSettings, staleAfter time.Duration)
 		return p, nil
 	}
 	now := p.now()
+	p.fofaQuery = file.FofaQuery
+	p.fofaNext = file.FofaNextPage
 	for i := range file.Proxies {
 		item := file.Proxies[i]
 		host, e := normalizeProxyHost(item.Host)
@@ -239,6 +245,24 @@ func (p *proxyPool) configure(settings poolSettings, staleAfter time.Duration) {
 	p.selection = settings.Selection
 	p.staleAfter = staleAfter
 	p.trimLocked(p.now())
+}
+
+func (p *proxyPool) fofaCursor() (string, int) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.fofaQuery, p.fofaNext
+}
+
+func (p *proxyPool) setFofaCursor(query string, next int) {
+	if next < 1 {
+		next = 1
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fofaQuery != query || p.fofaNext != next {
+		p.fofaQuery, p.fofaNext = query, next
+		p.dirty = true
+	}
 }
 
 func (p *proxyPool) addCandidate(host string, port int, country string, now time.Time) string {
@@ -950,7 +974,7 @@ func (p *proxyPool) save() error {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	p.mu.RLock()
-	file := poolFile{Version: 1, UpdatedAt: p.now(), Proxies: make([]upstreamProxy, 0, len(p.proxies))}
+	file := poolFile{Version: 1, UpdatedAt: p.now(), FofaQuery: p.fofaQuery, FofaNextPage: p.fofaNext, Proxies: make([]upstreamProxy, 0, len(p.proxies))}
 	for _, item := range p.proxies {
 		file.Proxies = append(file.Proxies, *item)
 	}

@@ -192,6 +192,21 @@ func TestFofaRotatesPageWindowWithoutIncreasingBudget(t *testing.T) {
 	}
 }
 
+func TestFofaCursorRestoreAndAdvanceCallback(t *testing.T) {
+	f := newFofaClient()
+	f.restoreCursor(`protocol="socks5"`, 7)
+	if got := f.windowStart(`protocol="socks5"`); got != 7 {
+		t.Fatalf("restored page = %d", got)
+	}
+	var query string
+	var next int
+	f.windowAdvance = func(q string, page int) { query, next = q, page }
+	f.advanceWindow(`protocol="socks5"`, 8, false, 1)
+	if query != `protocol="socks5"` || next != 8 {
+		t.Fatalf("cursor callback = %q %d", query, next)
+	}
+}
+
 func TestFofaPaginationUsesRawRowsWhenSomeAreMalformed(t *testing.T) {
 	fastFofaPaging(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
