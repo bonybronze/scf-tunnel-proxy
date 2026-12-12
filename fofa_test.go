@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseFofaResultShapes(t *testing.T) {
@@ -246,6 +248,41 @@ func TestFofaPaginationUsesRawRowsWhenSomeAreMalformed(t *testing.T) {
 	}
 	if pages != 2 || len(results) != 2 {
 		t.Fatalf("malformed row prematurely stopped pagination: pages=%d results=%d", pages, len(results))
+	}
+}
+
+func TestFofaFailureBackoffAndRecovery(t *testing.T) {
+	f := newFofaClient()
+	cfg := fofaConfig{IntervalMinutes: 120}
+	for index, expected := range []time.Duration{2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 12 * time.Hour, 12 * time.Hour} {
+		if !f.begin() {
+			t.Fatal("scrape did not start")
+		}
+		f.finish(errors.New("quota exhausted"), 0, 0, 0, 0, 0, 0, cfg.IntervalMinutes)
+		status := f.status(true, cfg)
+		if status.FailureCount != index+1 || status.NextAttempt == nil || status.LastFinished == nil {
+			t.Fatalf("failure status = %+v", status)
+		}
+		if got := status.NextAttempt.Sub(*status.LastFinished); got != expected {
+			t.Fatalf("failure %d backoff = %s, want %s", index+1, got, expected)
+		}
+		if f.autoDue(cfg.IntervalMinutes, time.Now()) {
+			t.Fatal("failed scrape was immediately retried")
+		}
+	}
+	f.mu.Lock()
+	f.nextAttempt = time.Now().Add(-time.Second)
+	f.mu.Unlock()
+	if !f.autoDue(cfg.IntervalMinutes, time.Now()) {
+		t.Fatal("backoff did not expire")
+	}
+	if !f.begin() {
+		t.Fatal("recovery scrape did not start")
+	}
+	f.finish(nil, 1, 1, 0, 0, 0, 1, cfg.IntervalMinutes)
+	status := f.status(true, cfg)
+	if status.FailureCount != 0 || status.NextAttempt != nil || status.LastSuccess == nil {
+		t.Fatalf("successful scrape did not reset backoff: %+v", status)
 	}
 }
 

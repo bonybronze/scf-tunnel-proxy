@@ -169,8 +169,8 @@ func upstreamAttemptTimeout(selected *selectedProxy) time.Duration {
 		return 6 * time.Second
 	}
 	timeout := time.Duration(latency)*time.Millisecond*3 + 750*time.Millisecond
-	if timeout < 2*time.Second {
-		return 2 * time.Second
+	if timeout < 1200*time.Millisecond {
+		return 1200 * time.Millisecond
 	}
 	if timeout > dialTimeout {
 		return dialTimeout
@@ -825,12 +825,7 @@ func (a *agent) scrapeLoop() {
 			if !cfg.Fofa.Enabled {
 				continue
 			}
-			status := a.fofa.status(true, cfg.Fofa)
-			if status.Running {
-				continue
-			}
-			interval := time.Duration(cfg.Fofa.IntervalMinutes) * time.Minute
-			if status.LastAttempt != nil && time.Since(*status.LastAttempt) < interval {
+			if !a.fofa.autoDue(cfg.Fofa.IntervalMinutes, time.Now()) {
 				continue
 			}
 			if err := a.triggerScrape(false); err != nil {
@@ -893,7 +888,7 @@ func (a *agent) runScrape(cfg agentConfig) {
 	if err != nil {
 		// Keep candidates from pages that already succeeded; a later page can
 		// fail without throwing away useful pool entries.
-		a.fofa.finish(err, len(results), added, duplicate, rejected, deferred, pages)
+		a.fofa.finish(err, len(results), added, duplicate, rejected, deferred, pages, cfg.Fofa.IntervalMinutes)
 		log.Printf("fofa_scrape_partial error=%q total=%d added=%d duplicate=%d rejected=%d deferred=%d pages=%d pool=%d",
 			err, len(results), added, duplicate, rejected, deferred, pages, a.pool.count())
 		if len(results) > 0 && a.pool.summary(now).BelowTarget {
@@ -902,7 +897,7 @@ func (a *agent) runScrape(cfg agentConfig) {
 		}
 		return
 	}
-	a.fofa.finish(nil, len(results), added, duplicate, rejected, deferred, pages)
+	a.fofa.finish(nil, len(results), added, duplicate, rejected, deferred, pages, cfg.Fofa.IntervalMinutes)
 	log.Printf("fofa_scrape_ok total=%d added=%d duplicate=%d rejected=%d deferred=%d pages=%d pool=%d",
 		len(results), added, duplicate, rejected, deferred, pages, a.pool.count())
 	if a.pool.summary(now).BelowTarget {

@@ -79,7 +79,7 @@ function renderIssues(s,c){
  const add=(tone,text)=>issues.push({tone,text});
  if(s.pool_save_error)add('error','代理池状态保存失败：'+s.pool_save_error);
  if(c&&c.omitted)add('error','连接监控容量保护已省略 '+c.omitted+' 条握手记录；请检查异常连接量。');
- if(f.last_error)add('error','FOFA 发现问题：'+f.last_error);
+ if(f.last_error){const quota=String(f.last_error).includes('F点余额不足');add('error',quota?'FOFA F点余额不足，请充值/更换账号或调整查询；现有池和健康检查继续运行。':'FOFA 发现问题：'+f.last_error);}
  if(h.state==='disabled')add('warning','后台健康检查已暂停，节点证据会逐渐过期。');
  if(h.state==='deferred')add('warning','健康检查延后：'+(h.defer_reason||'等待本地网络恢复'));
  if(h.last_direct_canary_ok===false&&h.state!=='deferred')add('warning','最近一次服务器直连 TLS 金丝雀失败；系统正在复查，恢复前不会据此判坏代理。');
@@ -107,6 +107,7 @@ function renderPool(s,rows,totalRows){
  if(f.last_attempt)fofaText+=' · 最近尝试 '+time(f.last_attempt);
  if(f.last_success)fofaText+=' · 最近成功 '+time(f.last_success);
  if(f.last_error)fofaText+=' · 最近错误：'+f.last_error;
+ if(f.next_attempt&&f.last_error)fofaText+=' · 连续失败 '+(f.failure_count||0)+' 次 · 下次自动重试 '+time(f.next_attempt)+'（手动抓取可提前验证）';
  if(f.last_attempt)fofaText+=' · 本轮有效候选 '+(f.last_total||0)+'（新增 '+(f.last_added||0)+' · 重复 '+(f.last_duplicate||0)+' · 拒绝 '+(f.last_rejected||0)+' · 容量延后 '+(f.last_deferred||0)+' · 完成页 '+(f.last_pages||0)+' · 耗时 '+((f.last_duration_ms||0)/1000).toFixed(1)+'s）';
  if(!f.running&&f.next_page)fofaText+=' · 下次从第 '+f.next_page+' 页继续';
  if(!f.api_key_set)fofaText+=' · 尚未配置 API Key';

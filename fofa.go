@@ -39,6 +39,7 @@ type fofaStatus struct {
 	Enabled        bool       `json:"enabled"`
 	Running        bool       `json:"running"`
 	LastAttempt    *time.Time `json:"last_attempt,omitempty"`
+	NextAttempt    *time.Time `json:"next_attempt,omitempty"`
 	LastSuccess    *time.Time `json:"last_success,omitempty"`
 	LastFinished   *time.Time `json:"last_finished_at,omitempty"`
 	LastDurationMS int64      `json:"last_duration_ms"`
@@ -53,6 +54,7 @@ type fofaStatus struct {
 	EmailSet       bool       `json:"email_set"`
 	APIKeySet      bool       `json:"api_key_set"`
 	IntervalMin    int        `json:"interval_minutes"`
+	FailureCount   int        `json:"failure_count"`
 	NextPage       int        `json:"next_page"`
 }
 
@@ -60,6 +62,7 @@ type fofaClient struct {
 	mu            sync.Mutex
 	running       bool
 	lastAttempt   time.Time
+	nextAttempt   time.Time
 	lastSuccess   time.Time
 	lastFinished  time.Time
 	lastDuration  time.Duration
@@ -70,6 +73,7 @@ type fofaClient struct {
 	lastRejected  int
 	lastDeferred  int
 	lastPages     int
+	failureCount  int
 	windowQuery   string
 	nextPage      int
 	windowAdvance func(string, int)
@@ -114,7 +118,7 @@ func (f *fofaClient) begin() bool {
 	return true
 }
 
-func (f *fofaClient) finish(err error, total, added, duplicate, rejected, deferred, pages int) {
+func (f *fofaClient) finish(err error, total, added, duplicate, rejected, deferred, pages, intervalMinutes int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.running = false
@@ -123,10 +127,21 @@ func (f *fofaClient) finish(err error, total, added, duplicate, rejected, deferr
 	f.lastTotal, f.lastAdded, f.lastDuplicate, f.lastRejected, f.lastDeferred, f.lastPages = total, added, duplicate, rejected, deferred, pages
 	if err != nil {
 		f.lastError = err.Error()
+		f.failureCount++
+		delay := time.Duration(intervalMinutes) * time.Minute
+		for i := 1; i < f.failureCount && delay < 12*time.Hour; i++ {
+			delay *= 2
+			if delay > 12*time.Hour {
+				delay = 12 * time.Hour
+			}
+		}
+		f.nextAttempt = f.lastFinished.Add(delay)
 		return
 	}
 	f.lastSuccess = time.Now()
 	f.lastError = ""
+	f.failureCount = 0
+	f.nextAttempt = time.Time{}
 }
 
 func (f *fofaClient) status(enabled bool, cfg fofaConfig) fofaStatus {
@@ -137,11 +152,15 @@ func (f *fofaClient) status(enabled bool, cfg fofaConfig) fofaStatus {
 		LastTotal: f.lastTotal, LastAdded: f.lastAdded, LastDuplicate: f.lastDuplicate,
 		LastRejected: f.lastRejected, LastDeferred: f.lastDeferred, LastPages: f.lastPages,
 		Query: cfg.Query, EmailSet: cfg.Email != "", APIKeySet: cfg.APIKey != "",
-		IntervalMin: cfg.IntervalMinutes, NextPage: f.nextPage, LastDurationMS: f.lastDuration.Milliseconds(),
+		IntervalMin: cfg.IntervalMinutes, FailureCount: f.failureCount, NextPage: f.nextPage, LastDurationMS: f.lastDuration.Milliseconds(),
 	}
 	if !f.lastAttempt.IsZero() {
 		t := f.lastAttempt
 		out.LastAttempt = &t
+	}
+	if !f.nextAttempt.IsZero() {
+		t := f.nextAttempt
+		out.NextAttempt = &t
 	}
 	if !f.lastSuccess.IsZero() {
 		t := f.lastSuccess
@@ -152,6 +171,18 @@ func (f *fofaClient) status(enabled bool, cfg fofaConfig) fofaStatus {
 		out.LastFinished = &t
 	}
 	return out
+}
+
+func (f *fofaClient) autoDue(intervalMinutes int, now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.running {
+		return false
+	}
+	if !f.nextAttempt.IsZero() {
+		return !now.Before(f.nextAttempt)
+	}
+	return f.lastAttempt.IsZero() || now.Sub(f.lastAttempt) >= time.Duration(intervalMinutes)*time.Minute
 }
 
 type fofaResponse struct {
